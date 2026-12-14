@@ -6,6 +6,24 @@ export {
 } from './session.js';
 export { ENGINE_EVENT_TYPES, isEngineEvent } from './events.js';
 export { createToolRegistry } from './tool-registry.js';
+export { createAgentLoop } from './agent-loop.js';
+export type {
+  AgentError,
+  AgentLoop,
+  AgentLoopOptions,
+  AgentRunInput,
+  AgentRunMessage,
+  AgentRunResult,
+} from './agent-loop.js';
+export type {
+  Provider,
+  ProviderMessage,
+  ProviderRequest,
+  ProviderResponse,
+  ProviderToolCall,
+} from './provider.js';
+export type { Tool, ToolContext, ToolResult } from './tools.js';
+export type { ChatMessage, SessionStore, StoredMessageRole } from './storage.js';
 export type {
   EngineErrorEvent,
   EngineErrorPayload,
@@ -14,12 +32,29 @@ export type {
   IsoTimestamp,
   MessageReceivedEvent,
   MessageReceivedPayload,
+  RunAbortedEvent,
+  RunAbortedPayload,
+  RunCompletedEvent,
+  RunCompletedPayload,
+  RunFailedEvent,
+  RunFailedPayload,
+  RunStartedEvent,
+  RunStartedPayload,
   Session,
   SessionClosedEvent,
   SessionClosedPayload,
   SessionCreatedEvent,
   SessionCreatedPayload,
   SessionId,
+  ToolCallCompletedEvent,
+  ToolCallCompletedPayload,
+  ToolCallStartedEvent,
+  ToolCallStartedPayload,
   ToolDefinition,
   ToolRegistry,
+  TurnCompletedEvent,
+  TurnCompletedPayload,
+  TurnStartedEvent,
+  TurnStartedPayload,
+  TurnStopReason,
 } from './types.js';

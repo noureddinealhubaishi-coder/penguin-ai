@@ -1,14 +1,21 @@
 # @penguin/core
 
-Engine contracts for PENGUIN AI (S1 foundation).
+Engine contracts for PENGUIN AI. Stage S2 adds the agent loop and the provider, tool and store
+interfaces.
 
 It contains:
 
-- `EngineEvent` and its payload types, plus the `isEngineEvent` type guard.
+- `EngineEvent` and its payload types, plus the `isEngineEvent` type guard. The contract now has
+  the run and turn lifecycle: `run.started`, `run.completed`, `run.aborted`, `run.failed`,
+  `turn.started`, `turn.completed`, `tool.call.started` and `tool.call.completed`.
 - The `Session` model with `createSession`, `serializeSession` and `parseSession`.
-- The `ToolRegistry` interface and a real in-memory registry: `createToolRegistry` can register,
-  list and look up tool definitions. It does not execute tools.
+- `createAgentLoop`: it receives a user message, emits the events, calls the injected provider and
+  tools, and handles abort, provider failure, tool failure and the turn limit.
+- The `Provider` interface and its request and response types. There is no provider implementation
+  and no network call.
+- The `Tool` interface, `ToolContext` and `ToolResult`. The in-memory `ToolRegistry` still holds
+  definitions only.
+- `SessionStore` and `ChatMessage`: the persistence port. The host layer implements it.
 
-It contains no agent loop and no provider call. Tool execution belongs to a later phase. See
-`docs/decisions/0003-source-first-packages.md` for why this package ships TypeScript source
-instead of a build output.
+No React import and no DOM code. The package stays source-first; see
+`docs/decisions/0003-source-first-packages.md` and `docs/decisions/0012-sqlite-local-store.md`.
