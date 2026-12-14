@@ -12,12 +12,15 @@ features. Nothing in the UI pretends to be one of those features.
 
 | Area                               | State                                                                     |
 | ---------------------------------- | ------------------------------------------------------------------------- |
-| Desktop shell (Tauri 2 + React 19) | Code present. Linux build blocked by missing system libraries. See below. |
+| Desktop shell (Tauri 2 + React 19) | Code present. Windows installer builds in CI. Linux build needs system libraries, see below. |
 | Browser shell (Vite)               | Builds and serves.                                                        |
 | Local engine host (Fastify)        | Builds, starts, serves `GET /health`.                                     |
 | Core contracts                     | Types, event guard, session model and in-memory tool registry.            |
 | Agent loop, providers, tools       | Not implemented. Later phase.                                             |
-| CI workflow                        | File present. It has never run: this repository has no remote.            |
+| CI workflow                        | Runs on every push and pull request. All three jobs pass: check, Playwright e2e, Windows installer. |
+
+The repository uses the SHA-256 object format. Standard actions/checkout cannot read it, so each
+job checks out with plain `git init --object-format=sha256` instead.
 
 ## Prerequisites
 
