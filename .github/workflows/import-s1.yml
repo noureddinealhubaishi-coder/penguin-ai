@@ -15,7 +15,6 @@ jobs:
       - name: Download and verify the S1 package
         run: |
           set -euo pipefail
-          git version
           curl -fsSL -o /tmp/s1.tar.gz "https://s1-handoff-package-go0la4.freebuff.site/s1.tar.gz"
           echo "0ec30500665428810e3c894eb4397a71a99c08a129b393ad6b0a139639177b53  /tmp/s1.tar.gz" | sha256sum -c -
           ls -l /tmp/s1.tar.gz
@@ -34,13 +33,12 @@ jobs:
           git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
           git fetch --depth=1 --no-tags origin s1
           git checkout -q -b s1 FETCH_HEAD
-          echo "checked_out_sha=$(git rev-parse HEAD)"
           tar -xzf /tmp/s1.tar.gz -C .
-          rm -f .github/workflows/import-s1.yml
+          rm -rf .github/workflows
           test -f package.json
           test -f pnpm-lock.yaml
           git add -A
-          git commit -q -m "feat: import S1 foundation (89 files from 87415df)"
+          git commit -q -m "feat: import S1 foundation (88 files, workflows follow separately)"
           echo "new_sha=$(git rev-parse HEAD)"
           echo "tree_files=$(git ls-tree -r --name-only HEAD | wc -l)"
           git push origin HEAD:s1
