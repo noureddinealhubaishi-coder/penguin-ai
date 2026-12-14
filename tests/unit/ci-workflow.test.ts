@@ -23,6 +23,14 @@ interface Workflow {
 const raw = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
 const workflow = parse(raw) as Workflow;
 
+// The repository uses the SHA-256 object format, so every job checks out with
+// plain git instead of actions/checkout. That step has a `run`, but it is not a
+// project command, so only `pnpm ...` steps are compared here.
+const pnpmRuns = (job: WorkflowJob | undefined): string[] =>
+  (job?.steps ?? [])
+    .map((step) => step.run)
+    .filter((run): run is string => typeof run === 'string' && run.startsWith('pnpm'));
+
 describe('CI workflow', () => {
   it('parses as YAML with a trigger and three jobs', () => {
     expect(workflow.on).toBeDefined();
@@ -33,8 +41,7 @@ describe('CI workflow', () => {
   });
 
   it('runs the required checks in order on Ubuntu', () => {
-    const runs = workflow.jobs['check']?.steps.map((step) => step.run).filter(Boolean);
-    expect(runs).toEqual([
+    expect(pnpmRuns(workflow.jobs['check'])).toEqual([
       'pnpm install --frozen-lockfile',
       'pnpm check:tauri-config',
       'pnpm typecheck',
@@ -60,8 +67,7 @@ describe('CI workflow', () => {
   it('runs Playwright against Chromium with system libraries on Ubuntu', () => {
     const job = workflow.jobs['e2e'];
     expect(job).toBeDefined();
-    const runs = job?.steps.map((step) => step.run).filter(Boolean);
-    expect(runs).toEqual([
+    expect(pnpmRuns(job)).toEqual([
       'pnpm install --frozen-lockfile',
       'pnpm build',
       'pnpm exec playwright install --with-deps chromium',
