@@ -9,7 +9,9 @@ pnpm doctor
 pnpm typecheck && pnpm lint && pnpm test && pnpm build
 ```
 
-Node.js 22.x is required. `pnpm doctor` fails on another major version.
+Node.js 22.13.0 or newer in the 22.x line is required, because the local store uses the built-in
+`node:sqlite` module, which needs no flag from that version. `pnpm doctor` fails on another major
+version.
 
 ## Commands
 
@@ -75,11 +77,37 @@ it. `pnpm lint` must report zero errors. Prettier owns formatting only.
 
 ## Environment
 
-`.env.example` lists the variable names. All are optional in S1:
+`.env.example` lists the variable names. All are optional:
 
 - `PENGUIN_ENGINE_HOST` default `127.0.0.1`
 - `PENGUIN_ENGINE_PORT` default `8787`
-- `VITE_ENGINE_URL` reserved, not read by the S1 UI
+- `PENGUIN_DATA_DIR` overrides the folder of the local database
+- `VITE_ENGINE_URL` reserved, not read by the UI
+
+## Local database
+
+`pnpm dev:server` opens `penguin.db` in the application data directory and applies the migrations
+at every start:
+
+- Windows: `%APPDATA%\ai.penguin.desktop\penguin.db`
+- macOS: `~/Library/Application Support/ai.penguin.desktop/penguin.db`
+- Linux: `$XDG_DATA_HOME/ai.penguin.desktop/penguin.db`, or `~/.local/share/...`
+
+Set `PENGUIN_DATA_DIR` to use another folder, for example to keep a scratch database. The file is
+never written inside the repository.
+
+## Migrations
+
+Migrations live in `apps/server/src/storage/migrations.ts`. They are numbered from 1 and applied in
+order, each in its own transaction, and recorded in `schema_migrations`. Running them again applies
+nothing.
+
+To change the schema:
+
+1. Add a new entry with the next number. Never edit a migration that has shipped.
+2. Add the statements to its `statements` array.
+3. Run `pnpm test`. `tests/integration/sqlite-store.test.ts` checks the order, a second run and a
+   rollback of a failing migration.
 
 ## Desktop notes
 

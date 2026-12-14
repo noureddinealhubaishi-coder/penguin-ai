@@ -46,6 +46,24 @@ so the repository pins 5.9.3. See `docs/decisions/0007-typescript-5x.md`.
 | `ajv`                       | 8.20.0  | MIT               | Validate the Tauri config schema      |
 | `yaml`                      | 2.9.1   | ISC               | Parse the CI workflow in a test       |
 
+## Local storage
+
+The local database adds **no npm package**. It uses the `node:sqlite` module that ships inside
+Node.js (`DatabaseSync`). Node.js is MIT licensed and its bundled SQLite library is in the public
+domain, so there is no new commercial restriction and no new notice to add to this list. The
+minimum Node.js version is 22.13.0, the first 22.x release where `node:sqlite` needs no flag.
+
+The alternatives were checked before the choice, with their prebuilt binaries:
+
+| Option                  | Licence       | Windows and Linux artefacts                                                                                                                                        | Why it was not chosen                                             |
+| ----------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `node:sqlite`           | MIT (Node.js) | None: part of the runtime.                                                                                                                                         | Chosen. No native addon in the Windows installer.                 |
+| `better-sqlite3@13.2.0` | MIT           | N-API prebuilds in the npm tarball for `win32-x64`, `win32-arm64`, `linux-x64`, `linux-arm64`, `linuxmusl-*`, `darwin-*`. The latest GitHub release has no assets. | Adds a native binary and a per-platform file to ship and audit.   |
+| `sql.js` (wasm)         | MIT           | None.                                                                                                                                                              | Keeps the database in memory and needs a manual export to a file. |
+| `sqlite3`               | BSD-3-Clause  | Native addon.                                                                                                                                                      | Its own README marks it deprecated and unmaintained.              |
+
+See `docs/decisions/0012-sqlite-local-store.md` for the evidence.
+
 ## Rust direct dependencies
 
 | Crate         | Version | Licence           | Needed for                          |

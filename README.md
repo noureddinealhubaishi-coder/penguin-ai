@@ -3,28 +3,33 @@
 PENGUIN AI is a local-first AI agent and software development platform. It runs on your
 computer. No paid service is required.
 
-This repository is the **foundation phase (S1) only**. It contains a working desktop shell, a
-browser build of the same UI, a local engine host with one health route, engine contracts and a
-shared design system. It does not contain an agent loop, providers, tools, a sandbox or preview
-features. Nothing in the UI pretends to be one of those features.
+This repository is the **core intelligence stage (S2)**. It contains a working desktop shell, a
+browser build of the same UI, a local engine host, engine contracts, the agent loop, the provider
+and tool interfaces, and a local SQLite store for sessions, messages and settings. There is no
+provider implementation and no tool implementation yet, so nothing in the UI or the host calls a
+model or the network. Nothing in the UI pretends to be one of those features.
 
 ## Status
 
-| Area                               | State                                                                     |
-| ---------------------------------- | ------------------------------------------------------------------------- |
-| Desktop shell (Tauri 2 + React 19) | Code present. Windows installer builds in CI. Linux build needs system libraries, see below. |
-| Browser shell (Vite)               | Builds and serves.                                                        |
-| Local engine host (Fastify)        | Builds, starts, serves `GET /health`.                                     |
-| Core contracts                     | Types, event guard, session model and in-memory tool registry.            |
-| Agent loop, providers, tools       | Not implemented. Later phase.                                             |
-| CI workflow                        | Runs on every push and pull request. All three jobs pass: check, Playwright e2e, Windows installer. |
+| Area                               | State                                                                                                                        |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Desktop shell (Tauri 2 + React 19) | Code present. Windows installer builds in CI. Linux build needs system libraries, see below.                                 |
+| Browser shell (Vite)               | Builds and serves.                                                                                                           |
+| Local engine host (Fastify)        | `GET /health` and the session, message and settings routes.                                                                  |
+| Core contracts                     | Types, twelve event types, event guard, session model, tool registry, `Provider` and `Tool` interfaces, `SessionStore` port. |
+| Agent loop                         | Implemented in `packages/core`: emits the events, drives provider and tools, handles abort, errors and the turn limit.       |
+| Storage                            | SQLite file in the application data directory, numbered migrations, restart-safe.                                            |
+| Providers, tools                   | Interfaces only. No implementation and no network call.                                                                      |
+| UI to engine wiring                | Not implemented. The UI does not call the engine.                                                                            |
+| CI workflow                        | Runs on every push and pull request. All three jobs pass: check, Playwright e2e, Windows installer.                          |
 
 The repository uses the SHA-256 object format. Standard actions/checkout cannot read it, so each
 job checks out with plain `git init --object-format=sha256` instead.
 
 ## Prerequisites
 
-- **Node.js 22.x** (tested with 22.24.0). Node 24 is not the target for this phase.
+- **Node.js 22.13.0 or newer in the 22.x line** (tested with 22.24.0). The store uses the built-in
+  `node:sqlite` module, which needs no flag from 22.13.0. Node 24 is not the target for this stage.
 - **pnpm 12.x** through Corepack: `corepack enable`.
 - **Windows desktop builds:** Windows 10/11, WebView2 (included in current Windows), Microsoft
   C++ Build Tools with the C++ workload, and the Rust MSVC toolchain. Exact steps are in
@@ -49,6 +54,9 @@ pnpm dev:server     # engine host only, http://127.0.0.1:8787
 pnpm dev:desktop    # Tauri window, needs the system libraries above
 ```
 
+The engine host creates its database in the application data directory on first start. Set
+`PENGUIN_DATA_DIR` to use another folder; the file is never written inside the repository.
+
 ## Check and build
 
 ```bash
@@ -69,7 +77,7 @@ pnpm doctor         # Node and pnpm versions
   `apps/desktop/src-tauri/tauri.conf.json` with the identifier `ai.penguin.desktop`.
 - **Linux:** `pnpm tauri build` fails in a container without `glib-2.0` and `webkit2gtk-4.1`.
   Install the distribution packages listed above before you build the desktop app.
-- **macOS** is untested in S1. Tauri supports it, but no macOS job exists.
+- **macOS** is untested. Tauri supports it, but no macOS job exists.
 - Browser shell, engine host and tests do not need system GUI libraries.
 
 ## Repository layout
@@ -77,8 +85,8 @@ pnpm doctor         # Node and pnpm versions
 ```
 apps/desktop   Tauri 2 window and its Vite frontend
 apps/web       browser build of the shared shell
-apps/server    Fastify local engine host (health route only)
-packages/core  engine types, event contract, session model, tool registry interface
+apps/server    Fastify local engine host, routes and the SQLite store
+packages/core  engine contracts, provider and tool interfaces, and the agent loop
 packages/ui    design tokens, primitives and the shared AppShell
 config         ESLint flat config
 docs           architecture, development, dependency licences and ADRs
@@ -87,7 +95,8 @@ scripts        environment check and icon generator
 .github        CI workflow
 ```
 
-Reserved packages (`store`, `providers`, `tools`, `sandbox`, `preview`, `github`) do not exist.
+Reserved packages (`providers`, `tools`, `sandbox`, `preview`, `github`) do not exist. The store
+lives inside `packages/core` (port) and `apps/server` (adapter), so there is no `packages/store`.
 See `docs/decisions/0005-no-reserved-packages.md`.
 
 ## Documentation

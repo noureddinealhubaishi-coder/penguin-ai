@@ -13,13 +13,22 @@ pnpm vitest run -t "switches theme"
 
 What the tests cover:
 
-- core: session creation and JSON round-trip, the event type guard, and the in-memory tool
-  registry (register, list, look up, duplicate rejection).
+- core: session creation and JSON round-trip, the event type guard over all twelve event types,
+  and the in-memory tool registry (register, list, look up, duplicate rejection).
+- agent loop: every state transition. A text answer, a tool call and a second turn, an unknown
+  tool, a throwing tool, abort before the first turn, abort during the provider call, abort after
+  a tool turn, a provider error, the turn limit, empty input, and the event contract.
+- storage: the migration order, a second migration run that changes nothing, a failing migration
+  that rolls back, an unknown recorded migration, a write, close, reopen and read of sessions,
+  messages and settings, a duplicate session and a message for an unknown session.
 - tokens: colour, spacing and typography values exist and match `tokens.css`.
 - shell: rendered with jsdom; panels, empty state, theme switch, `data-theme`, `localStorage`.
-- server: `GET /health` through Fastify injection; all other routes return 404.
+- server: `GET /health` through Fastify injection; unknown routes return 404.
+- server routes: sessions, messages and settings through a real temporary database file.
 - CI workflow: parsed as YAML and checked for the two jobs, required commands and the Windows
   installer artifact.
+
+S2 has 53 tests in 8 files. S1 had 23 tests in 5 files.
 
 The Playwright browser test is separate. It is not part of `pnpm test` (see
 `docs/decisions/0009-e2e-outside-default-test.md`).
