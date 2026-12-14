@@ -1,0 +1,16 @@
+{
+  "name": "@penguin/core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PENGUIN AI engine contracts: types, events, sessions and the tool registry interface (S1 skeleton).",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

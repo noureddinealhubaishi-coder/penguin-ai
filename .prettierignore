@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.turbo/
+pnpm-lock.yaml
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/icons/
+coverage/
+playwright-report/
+test-results/
