@@ -1,4 +1,6 @@
 import { buildServer } from './app.js';
+import { createSqliteStore } from './storage/session-store.js';
+import { resolveDatabasePath } from './storage/paths.js';
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8787;
@@ -11,11 +13,25 @@ if (!Number.isInteger(port) || port <= 0 || port > 65535) {
   process.exit(1);
 }
 
-const app = buildServer({ logger: true });
+const databasePath = resolveDatabasePath();
+const store = createSqliteStore(databasePath);
+const app = buildServer({ logger: true, store });
+
+app.log.info({ databasePath }, 'local database is ready');
+
+let closed = false;
+function closeStore(): void {
+  if (closed) {
+    return;
+  }
+  closed = true;
+  store.close();
+}
 
 async function shutdown(signal: string): Promise<void> {
   app.log.info({ signal }, 'shutting down engine host');
   await app.close();
+  closeStore();
   process.exit(0);
 }
 
@@ -29,5 +45,6 @@ try {
   await app.listen({ host, port });
 } catch (error) {
   app.log.error(error);
+  closeStore();
   process.exit(1);
 }
