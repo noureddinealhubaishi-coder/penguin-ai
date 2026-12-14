@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "fastify": "5.12.9"
+    "fastify": "5.12.9",
+    "@penguin/core": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

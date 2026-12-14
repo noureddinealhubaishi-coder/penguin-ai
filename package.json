@@ -2,11 +2,11 @@
   "name": "penguin-ai",
   "version": "0.1.0",
   "private": true,
-  "description": "PENGUIN AI - local-first AI agent and software development platform (S1 foundation).",
+  "description": "PENGUIN AI - local-first AI agent and software development platform (S2 core engine).",
   "type": "module",
   "packageManager": "pnpm@12.29.0",
   "engines": {
-    "node": ">=22.12.0 <23",
+    "node": ">=22.13.0 <23",
     "pnpm": ">=10"
   },
   "scripts": {

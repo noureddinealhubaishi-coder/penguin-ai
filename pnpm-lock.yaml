@@ -288,6 +288,9 @@ importers:
 
   apps/server:
     dependencies:
+      '@penguin/core':
+        specifier: workspace:*
+        version: link:../../packages/core
       fastify:
         specifier: 5.12.9
         version: 5.12.9

@@ -2,8 +2,10 @@
 import { execFileSync } from 'node:child_process';
 
 const expectedNodeMajor = 22;
+const minimumNodeMinor = 13;
 const nodeVersion = process.versions.node;
-const nodeMajor = Number(nodeVersion.split('.')[0]);
+const [nodeMajor, nodeMinor] = nodeVersion.split('.').map(Number);
+const nodeSupported = nodeMajor === expectedNodeMajor && nodeMinor >= minimumNodeMinor;
 let failed = false;
 
 function line(label, value, ok) {
@@ -11,9 +13,11 @@ function line(label, value, ok) {
   console.log(`${mark.padEnd(5)} ${label.padEnd(14)} ${value}`);
 }
 
-line('Node.js', nodeVersion, nodeMajor === expectedNodeMajor);
-if (nodeMajor !== expectedNodeMajor) {
-  console.error(`\nNode.js ${expectedNodeMajor}.x is required.`);
+line('Node.js', nodeVersion, nodeSupported);
+if (!nodeSupported) {
+  console.error(
+    `\nNode.js ${expectedNodeMajor}.${minimumNodeMinor}.0 or newer in the ${expectedNodeMajor}.x line is required (the store uses node:sqlite).`,
+  );
   failed = true;
 }
 
@@ -35,4 +39,4 @@ if (failed) {
   process.exit(1);
 }
 
-console.log('\nEnvironment is ready for S1.');
+console.log('\nEnvironment is ready for S2.');
