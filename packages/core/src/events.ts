@@ -5,6 +5,14 @@ export const ENGINE_EVENT_TYPES = [
   'session.closed',
   'message.received',
   'engine.error',
+  'run.started',
+  'run.completed',
+  'run.aborted',
+  'run.failed',
+  'turn.started',
+  'turn.completed',
+  'tool.call.started',
+  'tool.call.completed',
 ] as const satisfies readonly EngineEventType[];
 
 const eventTypeSet: ReadonlySet<string> = new Set(ENGINE_EVENT_TYPES);
