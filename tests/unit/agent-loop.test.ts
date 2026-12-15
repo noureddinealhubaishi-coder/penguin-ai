@@ -257,6 +257,11 @@ describe('createAgentLoop: tool calls', () => {
     });
     expect(provider.requests[1]?.messages).toEqual([
       { role: 'user', content: 'Use the tool' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'call_1', name: 'echo', input: { text: 'hi' } }],
+      },
       { role: 'tool', content: 'echoed hi', toolCallId: 'call_1', toolName: 'echo' },
     ]);
   });
@@ -285,6 +290,11 @@ describe('createAgentLoop: tool calls', () => {
       output: 'Unknown tool: missing',
     });
     expect(provider.requests[1]?.messages[1]).toEqual({
+      role: 'assistant',
+      content: '',
+      toolCalls: [{ id: 'call_1', name: 'missing', input: {} }],
+    });
+    expect(provider.requests[1]?.messages[2]).toEqual({
       role: 'tool',
       content: 'Unknown tool: missing',
       toolCallId: 'call_1',

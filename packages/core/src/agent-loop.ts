@@ -201,6 +201,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
       emit(sessionId, 'turn.completed', { runId, turnId, index, stopReason: 'tool-calls' });
 
+      messages.push({
+        role: 'assistant',
+        content: response.text,
+        toolCalls,
+      });
+
       for (const call of toolCalls) {
         emit(sessionId, 'tool.call.started', {
           runId,

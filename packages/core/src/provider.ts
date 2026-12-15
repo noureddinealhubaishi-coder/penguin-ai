@@ -9,6 +9,12 @@ export interface ProviderMessage {
   readonly content: string;
   readonly toolCallId?: string;
   readonly toolName?: string;
+  /**
+   * Tool calls the assistant asked for in this message. An assistant message with tool calls is
+   * sent before the tool messages that answer it, because OpenAI needs that order. Optional, so
+   * an old message or provider stays valid.
+   */
+  readonly toolCalls?: readonly ProviderToolCall[];
 }
 
 /** A tool call the provider asks the engine to run. */
