@@ -12,24 +12,31 @@
                                |
 +----------------------- apps/server -------------------------+
 | Fastify engine host: GET /health, sessions, messages,       |
-| settings. Local SQLite store (node:sqlite).                 |
-+------------------------------+-------------------------------+
-                               |
-+----------------------- packages/core ------------------------+
-| Engine contracts and the agent loop: events, Session,       |
-| Provider, Tool, SessionStore port, createAgentLoop.         |
-+-------------------------------------------------------------+
-        later phases add provider and tool implementations
+| settings, provider key routes. SQLite store (node:sqlite),  |
+| OS keychain adapter (@napi-rs/keyring, lazy).               |
++------------------+-----------------------------+-----------+
+                   |                             |
++------ packages/providers ------+   +---- packages/core ----+
+| Registry, ProviderError,       |   | Engine contracts and  |
+| OpenAI adapter over injectable |-->| the agent loop:       |
+| HTTP transport. No network in  |   | events, Session,      |
+| tests.                         |   | Provider, Tool,       |
++--------------------------------+   | SessionStore,         |
+                                     | SecretStore, loop.    |
+                                     +-----------------------+
+        later phases add tool implementations
 ```
 
 - **UI layer** (`packages/ui`, `apps/desktop`, `apps/web`) renders one screen. It takes no
   engine decisions and imports no provider code.
 - **Engine layer** (`packages/core`) owns sessions, events and the agent loop. It has no DOM code,
   no React import and no Node import.
-- **Host layer** (`apps/server`) runs the engine locally, exposes local HTTP routes and implements
-  the `SessionStore` port with a SQLite file.
-- **Provider and tool layers** are interfaces in `packages/core`. S2 has no implementation and no
-  network call.
+- **Host layer** (`apps/server`) runs the engine locally, exposes local HTTP routes, implements
+  the `SessionStore` port with a SQLite file and the `SecretStore` port with the OS keychain.
+- **Provider layer** (`packages/providers`) implements the `Provider` interface from core. S3
+  registers only `openai`. Provider tests use an injected transport, so no network call happens
+  in tests.
+- **Tool layer** is still an interface in `packages/core`. There is no tool implementation yet.
 
 ## The rules
 
@@ -40,8 +47,10 @@
 4. The event contract below is the boundary between the engine and the host.
 
 `apps/server` imports `@penguin/core` for **types only**. The core package ships TypeScript source
-(ADR 0003), so Node cannot load it at runtime; the host keeps its runnable code and depends on the
-engine contracts for shapes. This is a type import, erased at build time.
+(ADR 0003), so Node cannot load it at runtime; the host keeps its runnable code and depends on
+the engine contracts for shapes. This is a type import, erased at build time. The host imports
+`@penguin/providers` at runtime; that package compiles to `dist` and is built before the server
+(ADR 0013).
 
 ## Event contract
 
@@ -93,7 +102,10 @@ A tool that throws, or a tool name the loop does not know, becomes a tool result
 The loop sends that text back to the provider and continues, so one broken tool does not end the
 run.
 
-The loop performs no network call. The provider and the tools are injected interfaces.
+The loop performs no network call. The provider and the tools are injected interfaces. When a
+provider returns tool calls, the loop adds an assistant message with `toolCalls` before the tool
+result messages, because OpenAI needs that order. `toolCalls` is optional on `ProviderMessage`,
+so old messages stay valid.
 
 ## Storage
 
@@ -122,6 +134,31 @@ Rules:
 - SQLite runs inside the host through the built-in `node:sqlite` module. See
   `docs/decisions/0012-sqlite-local-store.md`.
 
+## Provider layer
+
+`packages/providers` contains `createProviderRegistry`, `createDefaultProviderRegistry`,
+`ProviderError`, `redactSecret` and the OpenAI adapter.
+
+- `ProviderConfig` has only non-secret values: `id`, `model` and optional `timeoutMs`.
+- `ProviderAdapter` maps one provider id to a `Provider`. `openai` is registered by default.
+- The OpenAI adapter uses `https://api.openai.com/v1/chat/completions` through an injectable
+  `ProviderTransport`; production uses Node 22 `fetch`. Messages, tool definitions, assistant
+  `toolCalls` and tool results are mapped both ways. Responses and errors are validated.
+- Errors use stable codes: `invalid_key`, `rate_limit`, `timeout`, `network`,
+  `invalid_response`, `cancelled`, `http_error` and `configuration`. The API key is replaced
+  with `[redacted]` in any vendor text before it appears in an error. There is no automatic
+  retry. The model comes from settings; there is no default paid model.
+
+## Secret store
+
+`packages/core/src/secrets.ts` declares `SecretStore` with `get`, `set` and `delete`.
+`apps/server/src/secrets/os-keychain.ts` implements it with `@napi-rs/keyring@2.1.3`:
+Windows Credential Manager, macOS Keychain, and Linux Secret Service only. Every `Entry` is
+created by one function that passes `{ linux: { store: 'secret-service' } }`; there is no
+keyutils or file fallback. The native module loads lazily on the first key operation. The
+service name is `ai.penguin.desktop` and entries are `provider.<id>.apiKey`. See
+`docs/decisions/0014-os-secret-store.md`.
+
 ## Host routes
 
 `apps/server/src/app.ts` builds the host. `GET /health` is unchanged. When a store is given,
@@ -137,7 +174,17 @@ Rules:
 | GET    | `/settings/:key`         | 200 `{ key, value }`, 404 if unset          |
 | PUT    | `/settings/:key`         | 200 `{ key, value }`, 400 without a string  |
 
-Errors use `{ error: { code, message } }`.
+When both a store and a secret store are given, `apps/server/src/routes-providers.ts` adds:
+
+| Method | Path                 | Result                                                |
+| ------ | -------------------- | ----------------------------------------------------- |
+| GET    | `/providers`         | 200 `{ providers: [{ id, configured }], active }`     |
+| PUT    | `/providers/:id/key` | 200 `{ provider: { id, configured: true } }`, 400/404 |
+| DELETE | `/providers/:id/key` | 200 `{ provider: { id, configured: false } }`, 404    |
+
+The active settings are `provider.id` and `provider.model`. No route ever returns a key.
+Store failure returns 503 with a clear code and no file fallback. Errors use
+`{ error: { code, message } }`.
 
 ## Sessions
 
@@ -158,26 +205,31 @@ See `docs/decisions/0011-in-memory-tool-registry.md`.
 
 ## Folder map
 
-| Path                            | Role                                                    |
-| ------------------------------- | ------------------------------------------------------- |
-| `apps/desktop/src-tauri`        | Rust crate, window config, capabilities, icons          |
-| `apps/desktop/src`              | React entry that renders `AppShell`                     |
-| `apps/web/src`                  | Same entry for the browser                              |
-| `apps/server/src/app.ts`        | Fastify app builder and health route                    |
-| `apps/server/src/routes.ts`     | Session, message and settings routes                    |
-| `apps/server/src/storage`       | SQLite store, migrations, database and path helpers     |
-| `apps/server/src/index.ts`      | Open the store, listen, signals, graceful close         |
-| `packages/core/src`             | Types, events, session, tool registry, provider, tools, |
-|                                 | store port and the agent loop                           |
-| `packages/ui/src/tokens.ts`     | Source of truth for spacing, colour and type scale      |
-| `packages/ui/src/tokens.css`    | CSS custom properties for light and dark                |
-| `packages/ui/src/primitives`    | Button, Panel, AppBar                                   |
-| `packages/ui/src/app-shell.tsx` | The one screen both apps render                         |
-| `config`                        | ESLint flat config                                      |
-| `tests/unit`                    | Core, loop, tokens and rendered shell tests             |
-| `tests/integration`             | Host routes and the SQLite store through real files     |
-| `tests/e2e`                     | Playwright browser test                                 |
-| `scripts`                       | Environment check, icon generator                       |
+| Path                                  | Role                                                    |
+| ------------------------------------- | ------------------------------------------------------- |
+| `apps/desktop/src-tauri`              | Rust crate, window config, capabilities, icons          |
+| `apps/desktop/src`                    | React entry that renders `AppShell`                     |
+| `apps/web/src`                        | Same entry for the browser                              |
+| `apps/server/src/app.ts`              | Fastify app builder and health route                    |
+| `apps/server/src/routes.ts`           | Session, message and settings routes                    |
+| `apps/server/src/routes-providers.ts` | Provider key and status routes                          |
+| `apps/server/src/providers`           | Provider service: settings + key -> `Provider`          |
+| `apps/server/src/secrets`             | OS keychain `SecretStore` adapter, lazy load, Linux pin |
+| `apps/server/src/storage`             | SQLite store, migrations, database and path helpers     |
+| `apps/server/src/index.ts`            | Open the store, listen, signals, graceful close         |
+| `packages/core/src`                   | Types, events, session, tool registry, provider, tools, |
+|                                       | store and secret ports, and the agent loop              |
+| `packages/providers/src`              | Registry, errors, redaction, OpenAI adapter and mapping |
+| `packages/providers/src/openai`       | Transport, request/response mapping and the adapter     |
+| `packages/ui/src/tokens.ts`           | Source of truth for spacing, colour and type scale      |
+| `packages/ui/src/tokens.css`          | CSS custom properties for light and dark                |
+| `packages/ui/src/primitives`          | Button, Panel, AppBar                                   |
+| `packages/ui/src/app-shell.tsx`       | The one screen both apps render                         |
+| `config`                              | ESLint flat config                                      |
+| `tests/unit`                          | Core, loop, tokens and rendered shell tests             |
+| `tests/integration`                   | Host routes and the SQLite store through real files     |
+| `tests/e2e`                           | Playwright browser test                                 |
+| `scripts`                             | Environment check, icon generator                       |
 
 ## Desktop window
 

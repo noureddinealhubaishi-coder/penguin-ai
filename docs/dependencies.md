@@ -29,6 +29,7 @@ so the repository pins 5.9.3. See `docs/decisions/0007-typescript-5x.md`.
 | `vite`                      | 8.4.2   | MIT               | Dev server and production bundling    |
 | `@vitejs/plugin-react`      | 6.3.1   | MIT               | React transform for Vite              |
 | `fastify`                   | 5.12.9  | MIT               | Local engine HTTP host                |
+| `@napi-rs/keyring`          | 2.1.3   | MIT (main)        | OS keychain for provider API keys     |
 | `tsx`                       | 4.23.16 | MIT               | Run the server from TypeScript in dev |
 | `@types/node`               | 22.20.8 | MIT               | Node types                            |
 | `vitest`                    | 5.1.2   | MIT               | Unit and integration test runner      |
@@ -63,6 +64,35 @@ The alternatives were checked before the choice, with their prebuilt binaries:
 | `sqlite3`               | BSD-3-Clause  | Native addon.                                                                                                                                                      | Its own README marks it deprecated and unmaintained.              |
 
 See `docs/decisions/0012-sqlite-local-store.md` for the evidence.
+
+## OS keychain (`@napi-rs/keyring@2.1.3`)
+
+The provider layer adds one native package, and only to `apps/server`. Its main package is MIT
+and ships a `LICENSE`. Each platform package carries a generated `LICENSE.third-party.md` for
+the statically linked Rust crates. MIT alone is not the full notice set:
+
+- Windows packages add ISC (`libloading`), Unlicense OR MIT (`aho-corasick`, `byteorder`,
+  `memchr`), and Unicode-3.0 with MIT/Apache-2.0 (`unicode-ident`), across 54 Rust crates.
+- macOS packages add ISC (`libloading`), Unlicense OR MIT (`memchr`), and Unicode-3.0 with
+  MIT/Apache-2.0 (`unicode-ident`), across 38 Rust crates.
+- Linux packages add ISC (`libloading`), BSD-3-Clause (`subtle`), Unlicense OR MIT (`memchr`),
+  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (`rustix`, `linux-raw-sys`), and
+  Unicode-3.0 with MIT/Apache-2.0 (`unicode-ident`). They also embed libdbus 1.14.4, licensed
+  `AFL-2.1 OR GPL-2.0-or-later`; the project uses the permissive AFL-2.1 option and keeps the
+  libdbus copyright notices and licence text.
+
+The package `LICENSE` and every Windows, Linux and macOS platform `LICENSE.third-party.md` are
+kept under `docs/licenses/napi-rs-keyring/`. The summary is
+[`docs/licenses/napi-rs-keyring.md`](licenses/napi-rs-keyring.md). When a platform installer is
+shipped, it must carry the notices for the platform binary inside it. The OpenAI adapter adds no
+SDK dependency: it uses the `fetch` built into Node 22.
+
+Runtime requirements: Windows uses system libraries including `advapi32` and needs the Visual
+C++ 2015-2022 runtime (`VCRUNTIME140.dll` and UCRT); Linux needs glibc/libdl/libgcc_s/libpthread/
+librt plus a running D-Bus session and Secret Service and does not need `libsecret` or `libdbus`
+as system libraries; macOS uses the Security and CoreFoundation frameworks.
+
+See `docs/decisions/0014-os-secret-store.md`.
 
 ## Rust direct dependencies
 
@@ -131,3 +161,5 @@ Apache-2.0 or ISC. No package in the tree is marked with a commercial restrictio
   `minimumReleaseAgeExclude`.
 - No dependency sends telemetry. Turborepo telemetry is disabled in CI with
   `TURBO_TELEMETRY_DISABLED=1`.
+- `@napi-rs/keyring` ships prebuilt N-API binaries and has no install or postinstall script, so
+  no new entry is needed in `allowBuilds`.
