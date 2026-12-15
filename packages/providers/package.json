@@ -1,0 +1,24 @@
+{
+  "name": "@penguin/providers",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PENGUIN AI provider layer: registry, unified errors and the OpenAI chat completions adapter (S3).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@penguin/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}

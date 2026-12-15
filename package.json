@@ -30,6 +30,7 @@
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@penguin/core": "workspace:*",
+    "@penguin/providers": "workspace:*",
     "@penguin/ui": "workspace:*",
     "@playwright/test": "1.66.0",
     "@testing-library/react": "16.3.3",

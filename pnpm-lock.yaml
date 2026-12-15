@@ -191,6 +191,9 @@ importers:
       '@penguin/core':
         specifier: workspace:*
         version: link:packages/core
+      '@penguin/providers':
+        specifier: workspace:*
+        version: link:packages/providers
       '@penguin/ui':
         specifier: workspace:*
         version: link:packages/ui
@@ -341,6 +344,19 @@ importers:
 
   packages/core:
     devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
+  packages/providers:
+    dependencies:
+      '@penguin/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@types/node':
+        specifier: 22.20.8
+        version: 22.20.8
       typescript:
         specifier: 5.9.3
         version: 5.9.3
