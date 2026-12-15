@@ -22,10 +22,10 @@ export function AppBar({ productName, tagline, phaseLabel, actions }: AppBarProp
         </p>
         <p className="truncate text-xs text-[var(--pg-text-muted)]">{tagline}</p>
       </div>
-      <span className="ml-2 hidden rounded-full border border-[var(--pg-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--pg-text-muted)] sm:inline">
+      <span className="ms-2 hidden rounded-full border border-[var(--pg-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--pg-text-muted)] sm:inline">
         {phaseLabel}
       </span>
-      {actions ? <div className="ml-auto flex items-center gap-2">{actions}</div> : null}
+      {actions ? <div className="ms-auto flex flex-wrap items-center gap-2">{actions}</div> : null}
     </header>
   );
 }
