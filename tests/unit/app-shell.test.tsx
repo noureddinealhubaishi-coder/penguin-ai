@@ -192,4 +192,65 @@ describe('AppShell language, theme and chat', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('saves provider settings and the key through the host without calling run', async () => {
+    const key = 'sk-dummy-provider-settings-test-not-a-real-key';
+    const setSetting = vi.fn(async () => undefined);
+    const setProviderKey = vi.fn(async (providerId: string) => ({
+      id: providerId,
+      configured: true,
+    }));
+    const deleteProviderKey = vi.fn(async (providerId: string) => ({
+      id: providerId,
+      configured: false,
+    }));
+    const client = createFakeClient({
+      listProviders: vi.fn(async () => ({
+        providers: [{ id: 'openai', configured: false }],
+        active: { providerId: null, model: null },
+      })),
+      setSetting,
+      setProviderKey,
+      deleteProviderKey,
+    });
+
+    render(<AppShell client={client} />);
+    await screen.findByText('First chat');
+    fireEvent.click(screen.getByRole('button', { name: 'إعدادات المزوّد' }));
+
+    expect(await screen.findByRole('heading', { name: 'إعدادات المزوّد' })).toBeDefined();
+    const select = (await screen.findByLabelText('المزوّد')) as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe('openai'));
+    expect(screen.getByText('غير مهيأ')).toBeDefined();
+    expect(screen.getByText('لا يتصل هذا الإعداد بمزوّد الذكاء الاصطناعي.')).toBeDefined();
+
+    fireEvent.change(screen.getByLabelText('النموذج'), { target: { value: 'fake-s4-model' } });
+    fireEvent.click(screen.getByRole('button', { name: 'حفظ إعدادات المزوّد' }));
+    await waitFor(() => expect(setSetting).toHaveBeenCalledTimes(2));
+    expect(setSetting).toHaveBeenNthCalledWith(1, 'provider.id', 'openai');
+    expect(setSetting).toHaveBeenNthCalledWith(2, 'provider.model', 'fake-s4-model');
+    expect(client.run).not.toHaveBeenCalled();
+    expect(screen.getByText('تم حفظ الإعدادات.')).toBeDefined();
+
+    const keyInput = screen.getByLabelText('مفتاح API') as HTMLInputElement;
+    expect(keyInput.value).toBe('');
+    fireEvent.change(keyInput, { target: { value: key } });
+    fireEvent.click(screen.getByRole('button', { name: 'حفظ المفتاح' }));
+    await waitFor(() => expect(setProviderKey).toHaveBeenCalledWith('openai', key));
+    expect(setProviderKey).toHaveBeenCalledTimes(1);
+    expect(keyInput.value).toBe('');
+    expect(document.body.textContent).not.toContain(key);
+    expect(JSON.stringify({ ...window.localStorage })).not.toContain(key);
+    expect(JSON.stringify({ ...window.sessionStorage })).not.toContain(key);
+    expect(screen.getByText('تم حفظ المفتاح في مخزن الأسرار.')).toBeDefined();
+    expect(screen.getByText('مُهيأ')).toBeDefined();
+    expect(client.run).not.toHaveBeenCalled();
+    expect(client.listProviders).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'حذف المفتاح' }));
+    await waitFor(() => expect(deleteProviderKey).toHaveBeenCalledWith('openai'));
+    expect(screen.getByText('تم حذف المفتاح.')).toBeDefined();
+    expect(screen.getByText('غير مهيأ')).toBeDefined();
+    expect(client.run).not.toHaveBeenCalled();
+  });
 });

@@ -11,8 +11,8 @@ import {
 } from './i18n.js';
 import { AppBar } from './primitives/app-bar.js';
 import { Button } from './primitives/button.js';
-import { Panel } from './primitives/panel.js';
 import { ChatScreen } from './screens/chat-screen.js';
+import { ProviderSettings } from './screens/provider-settings.js';
 import { applyTheme, readInitialTheme, storeTheme } from './theme.js';
 import type { ThemeName } from './tokens.js';
 
@@ -175,9 +175,11 @@ export function AppShell({ client }: AppShellProps = {}) {
             language={language}
           />
         ) : (
-          <Panel title={t('settingsTitle')} description={t('settingsDescription')}>
-            <p className="text-sm text-[var(--pg-text-muted)]">{t('noProviderCall')}</p>
-          </Panel>
+          <ProviderSettings
+            key={activeClient ? 'settings-connected' : 'settings-disconnected'}
+            client={activeClient}
+            language={language}
+          />
         )}
       </main>
 
