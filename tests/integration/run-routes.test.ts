@@ -335,6 +335,39 @@ describe('conversation run bridge', () => {
     });
   });
 
+  it('does not call the provider on session, setting or provider key routes', async () => {
+    let calls = 0;
+    app = buildApp(async () => {
+      calls += 1;
+      return jsonResponse('called');
+    });
+    await start();
+    const headers = { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' };
+
+    const listed = await fetch(`${baseUrl}/sessions`, { headers });
+    expect(listed.status).toBe(200);
+    const providers = await fetch(`${baseUrl}/providers`, { headers });
+    expect(providers.status).toBe(200);
+    const model = await fetch(`${baseUrl}/settings/provider.model`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ value: 'fake-s4-model' }),
+    });
+    expect(model.status).toBe(200);
+    const key = await fetch(`${baseUrl}/providers/openai/key`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ key: DUMMY_KEY }),
+    });
+    expect(key.status).toBe(200);
+    expect(calls).toBe(0);
+
+    const run = await postRun(SESSION_ID, 'Now send');
+    expect(run.status).toBe(200);
+    await run.text();
+    expect(calls).toBe(1);
+  });
+
   it('returns 400 and 404 before starting a run', async () => {
     app = buildApp(async () => jsonResponse('ok'));
     await start();

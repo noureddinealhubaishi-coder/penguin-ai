@@ -21,6 +21,9 @@ It contains:
 - `SecretStore`: the secret port with `get`, `set` and `delete`. The host layer implements it
   with the OS keychain; core knows no keychain, file or Node module.
 
-No React import and no DOM code. The package stays source-first; see
+No React import and no DOM code. S4's server imports the agent loop at runtime, so the package
+compiles to `dist` for Node like `packages/providers`; its exports give TypeScript the source
+types and Node the built JavaScript. Vitest aliases the package to its source. See
 `docs/decisions/0003-source-first-packages.md`, `docs/decisions/0012-sqlite-local-store.md`,
-`docs/decisions/0013-provider-layer.md` and `docs/decisions/0014-os-secret-store.md`.
+`docs/decisions/0013-provider-layer.md`, `docs/decisions/0014-os-secret-store.md` and
+`docs/decisions/0015-run-bridge-protocol.md`.

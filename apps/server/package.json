@@ -2,7 +2,7 @@
   "name": "@penguin/server",
   "version": "0.1.0",
   "private": true,
-  "description": "PENGUIN AI local engine host: health, local store, provider settings and OS secret store.",
+  "description": "PENGUIN AI local engine host: health, local store, provider settings, OS secret store and authenticated SSE run bridge.",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {

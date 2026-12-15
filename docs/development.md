@@ -82,21 +82,37 @@ it. `pnpm lint` must report zero errors. Prettier owns formatting only.
 
 `.env.example` lists the variable names. All are optional:
 
-- `PENGUIN_ENGINE_HOST` default `127.0.0.1`
 - `PENGUIN_ENGINE_PORT` default `8787`
 - `PENGUIN_DATA_DIR` overrides the folder of the local database
-- `VITE_ENGINE_URL` reserved, not read by the UI
+- `PENGUIN_ENGINE_TOKEN` shared local auth token for the host and the UI connection form
 
-Never put an API key in `.env` or any file. Provider keys live only in the OS keychain.
+The host always binds `127.0.0.1`; `PENGUIN_ENGINE_HOST` is not read. `VITE_ENGINE_URL` is not
+used because the UI client targets `http://127.0.0.1:8787`. When `PENGUIN_ENGINE_TOKEN` is not
+set, the host generates a CSPRNG token and fails closed for the UI. For a manual S4 run, generate
+a token and use the same value for the host and the UI connection form:
 
-## Provider keys
+```bash
+export PENGUIN_ENGINE_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+pnpm dev:server
+# another terminal: pnpm dev:web
+# paste the same token into the connection form
+```
 
-The local engine exposes key routes on `127.0.0.1`:
+The UI keeps the token in memory only. Do not put it in HTML, JavaScript bundles, browser
+storage, logs or a file. Never put an API key in `.env` or any file. Provider keys live only in
+the OS keychain.
+
+## Provider keys and conversation runs
+
+The local engine exposes routes on `127.0.0.1`. Every data route requires
+`Authorization: Bearer <token>` when auth is enabled (the production server always enables it).
 
 - `GET /providers`: supported providers, `configured: true|false`, and `provider.id` /
   `provider.model`. It never returns a key.
 - `PUT /providers/:id/key` with `{ "key": "..." }`: saves the key in the OS keychain.
 - `DELETE /providers/:id/key`: deletes the key.
+- `POST /sessions/:id/runs` with `{ "text": "..." }`: starts one run and streams SSE events.
+- `POST /sessions/:id/runs/cancel`: aborts the active run for the session.
 
 Key entry names are `provider.openai.apiKey` under service `ai.penguin.desktop`. The native
 module `@napi-rs/keyring@2.1.3` loads lazily on the first key operation. On Linux the adapter
@@ -105,9 +121,18 @@ operation fails clearly and writes no file. Windows needs the Visual C++ runtime
 [Testing](testing.md) for the Windows credential store smoke test. Only the server package
 depends on `@napi-rs/keyring`.
 
-To build a provider, set `provider.id` and `provider.model` through `/settings/:key` and store
-the key. The model is required; the adapter has no default paid model. S3 registers `openai`
-only. Never log a key or put it in an error, event, setting or test fixture; use dummy values.
+Use the **Provider settings** screen to choose OpenAI, enter a model and save the key. The model
+is required because the adapter has no default paid model; S4 registers `openai` only. Saving a
+key or loading settings never builds a provider and never calls an AI vendor. The first provider
+call starts only when the user presses **Send** in a conversation. The UI clears the key input
+after save and never displays it again. Never log a key or put it in an error, event, setting,
+SQLite, browser storage or test fixture; use dummy values.
+
+The run bridge streams each core engine event over SSE (`event: <type>`, `data: <EngineEvent>`).
+A bridge failure uses `event: error` with a safe code and message. There is one active run per
+session (a second request gets 409), no automatic retry and no word-by-word streaming. Closing
+the browser request or calling cancel aborts the run. User and assistant text messages are saved
+in SQLite; failed or aborted runs keep only the user message.
 
 ## Local database
 

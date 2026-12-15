@@ -6,6 +6,10 @@ and bundles it.
 `apps/desktop/src-tauri/tauri.conf.json` uses `"targets": "all"`. On Windows that produces both an
 MSI and an NSIS setup program. The `beforeBuildCommand` (`pnpm build`) builds the frontend first.
 
+S4 keeps the Node host as a manual local process; the installer does not embed it. The Tauri
+CSP allows `connect-src 'self' http://127.0.0.1:8787` so the window can reach the local host
+and its SSE stream. Other remote network destinations stay blocked by `default-src 'self'`.
+
 ## Linux
 
 The build needs development headers for GLib, GTK 3, WebKitGTK 4.1 and librsvg. A normal desktop

@@ -38,9 +38,10 @@ export function describeHostError(error: unknown, language: Language): string {
       case 'run.failed':
         return translate(language, 'errorRunFailed');
       case 'provider.failed':
+        return translate(language, 'errorProviderUnavailable');
       case 'secret_store.unavailable':
       case 'secret_store.failed':
-        return translate(language, 'errorProviderUnavailable');
+        return translate(language, 'errorSecretStore');
       case 'store.failed':
         return translate(language, 'errorStore');
       default:

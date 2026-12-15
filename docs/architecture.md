@@ -8,11 +8,12 @@
 |                    both render @penguin/ui/AppShell         |
 +------------------------------+-------------------------------+
                                |
-                     local HTTP (not wired yet)
+        local HTTP + SSE: local token, CORS, 127.0.0.1:8787
                                |
 +----------------------- apps/server -------------------------+
 | Fastify engine host: GET /health, sessions, messages,       |
-| settings, provider key routes. SQLite store (node:sqlite),  |
+| settings, provider key routes, SSE run bridge and cancel.   |
+| Token auth and exact-origin CORS. SQLite store (node:sqlite),|
 | OS keychain adapter (@napi-rs/keyring, lazy).               |
 +------------------+-----------------------------+-----------+
                    |                             |
@@ -27,12 +28,14 @@
         later phases add tool implementations
 ```
 
-- **UI layer** (`packages/ui`, `apps/desktop`, `apps/web`) renders one screen. It takes no
-  engine decisions and imports no provider code.
+- **UI layer** (`packages/ui`, `apps/desktop`, `apps/web`) renders the chat and provider
+  settings screens. It takes no engine decisions and imports no provider code. Its typed host
+  client talks only to the local engine with the local token.
 - **Engine layer** (`packages/core`) owns sessions, events and the agent loop. It has no DOM code,
   no React import and no Node import.
-- **Host layer** (`apps/server`) runs the engine locally, exposes local HTTP routes, implements
-  the `SessionStore` port with a SQLite file and the `SecretStore` port with the OS keychain.
+- **Host layer** (`apps/server`) runs the engine locally, exposes authenticated local HTTP and
+  SSE routes, implements the `SessionStore` port with a SQLite file and the `SecretStore` port
+  with the OS keychain.
 - **Provider layer** (`packages/providers`) implements the `Provider` interface from core. S3
   registers only `openai`. Provider tests use an injected transport, so no network call happens
   in tests.
@@ -46,11 +49,10 @@
 3. No package imports an app. Dependencies point inward: apps → ui/core, server → core.
 4. The event contract below is the boundary between the engine and the host.
 
-`apps/server` imports `@penguin/core` for **types only**. The core package ships TypeScript source
-(ADR 0003), so Node cannot load it at runtime; the host keeps its runnable code and depends on
-the engine contracts for shapes. This is a type import, erased at build time. The host imports
-`@penguin/providers` at runtime; that package compiles to `dist` and is built before the server
-(ADR 0013).
+`apps/server` now imports `createAgentLoop` from `@penguin/core` at runtime, so S4 compiles
+`packages/core` to `dist` like `packages/providers` (ADR 0015). Its exports give TypeScript the
+source types and Node the built JavaScript; Vitest aliases both packages to their source. The
+build order is core, providers, then server.
 
 ## Event contract
 
@@ -182,9 +184,41 @@ When both a store and a secret store are given, `apps/server/src/routes-provider
 | PUT    | `/providers/:id/key` | 200 `{ provider: { id, configured: true } }`, 400/404 |
 | DELETE | `/providers/:id/key` | 200 `{ provider: { id, configured: false } }`, 404    |
 
+When a run bridge is present, `apps/server/src/routes-runs.ts` adds:
+
+| Method | Path                        | Result                                                    |
+| ------ | --------------------------- | --------------------------------------------------------- |
+| POST   | `/sessions/:id/runs`        | 200 SSE engine events, 400, 404, or 409 `run.in_progress` |
+| POST   | `/sessions/:id/runs/cancel` | 200 `{ cancelled: true }`, 404, or 409 `run.not_running`  |
+
 The active settings are `provider.id` and `provider.model`. No route ever returns a key.
 Store failure returns 503 with a clear code and no file fallback. Errors use
 `{ error: { code, message } }`.
+
+## Run bridge and local access
+
+`POST /sessions/:id/runs` takes `{ text }`. One active run is allowed per session. The route
+reads the history from `SessionStore`, builds the active provider only at that moment, runs
+`AgentLoop` and sends each engine event as SSE `event: <type>` with the full event JSON. Bridge
+failures use `event: error` with a safe code and message. The route stores the user message from
+the `message.received` event and the assistant message from the completed `message.received`
+event, so stored ids match the streamed event ids. A failed or aborted run keeps only the user
+message. Closing the client connection aborts the run. `POST /sessions/:id/runs/cancel` aborts
+the same controller. There is no retry and no word-by-word streaming.
+
+Local access has three layers:
+
+1. The host binds `ENGINE_HOST = '127.0.0.1'` in `apps/server/src/index.ts`; no environment
+   variable overrides it.
+2. `apps/server/src/auth.ts` allows only the exact local Vite and Tauri origins. Unknown origins
+   get 403 with no CORS headers. A preflight from an allowed origin gets 204 without a token.
+3. Every data route requires `Authorization: Bearer <token>` when `authToken` is set. The token
+   comes from the CSPRNG or `PENGUIN_ENGINE_TOKEN`; comparison hashes both values and uses
+   `timingSafeEqual`. It never appears in logs, errors, SSE events or responses. The production
+   entry always enables auth; old S1-S3 route tests that omit it keep their test setup.
+
+The UI keeps the local token in memory only. Provider keys go only to the provider key routes
+and the OS keychain. See ADRs 0015 and 0016.
 
 ## Sessions
 
@@ -210,9 +244,11 @@ See `docs/decisions/0011-in-memory-tool-registry.md`.
 | `apps/desktop/src-tauri`              | Rust crate, window config, capabilities, icons          |
 | `apps/desktop/src`                    | React entry that renders `AppShell`                     |
 | `apps/web/src`                        | Same entry for the browser                              |
-| `apps/server/src/app.ts`              | Fastify app builder and health route                    |
+| `apps/server/src/app.ts`              | Fastify app builder, guards and health route            |
+| `apps/server/src/auth.ts`             | Local token check, loopback host and CORS allow-list    |
 | `apps/server/src/routes.ts`           | Session, message and settings routes                    |
 | `apps/server/src/routes-providers.ts` | Provider key and status routes                          |
+| `apps/server/src/routes-runs.ts`      | SSE run bridge, run lock, cancel and message storage    |
 | `apps/server/src/providers`           | Provider service: settings + key -> `Provider`          |
 | `apps/server/src/secrets`             | OS keychain `SecretStore` adapter, lazy load, Linux pin |
 | `apps/server/src/storage`             | SQLite store, migrations, database and path helpers     |
@@ -224,9 +260,12 @@ See `docs/decisions/0011-in-memory-tool-registry.md`.
 | `packages/ui/src/tokens.ts`           | Source of truth for spacing, colour and type scale      |
 | `packages/ui/src/tokens.css`          | CSS custom properties for light and dark                |
 | `packages/ui/src/primitives`          | Button, Panel, AppBar                                   |
-| `packages/ui/src/app-shell.tsx`       | The one screen both apps render                         |
+| `packages/ui/src/host-client.ts`      | Typed host client, auth header, SSE parser and cancel   |
+| `packages/ui/src/i18n.ts`             | Arabic and English messages, RTL/LTR direction          |
+| `packages/ui/src/screens`             | Chat screen and provider settings screen                |
+| `packages/ui/src/app-shell.tsx`       | Navigation, language, theme and connection form         |
 | `config`                              | ESLint flat config                                      |
-| `tests/unit`                          | Core, loop, tokens and rendered shell tests             |
+| `tests/unit`                          | Core, loop, auth, client, tokens and rendered UI tests  |
 | `tests/integration`                   | Host routes and the SQLite store through real files     |
 | `tests/e2e`                           | Playwright browser test                                 |
 | `scripts`                             | Environment check, icon generator                       |
@@ -234,6 +273,8 @@ See `docs/decisions/0011-in-memory-tool-registry.md`.
 ## Desktop window
 
 Tauri 2 owns the window and loads the Vite build. The Rust side has no command handlers and no
-plugins beyond `core:default`. The UI does not call the engine yet, so the routes are tested
-through HTTP injection instead of the UI. Hosting the Node host inside the Tauri app is a later
-decision; `node:sqlite` keeps that step free of native addons (ADR 0012).
+plugins beyond `core:default`. The Tauri CSP keeps `default-src 'self'` and sets
+`connect-src 'self' http://127.0.0.1:8787` so the UI can fetch the local host, including SSE,
+without allowing any other remote destination. The Node host is still a manual separate
+process and is not embedded in the installer in S4. Hosting the Node host inside the Tauri app
+is a later decision; `node:sqlite` keeps that step free of native addons (ADR 0012).

@@ -8,7 +8,8 @@ network.
 ```bash
 pnpm test
 pnpm vitest run tests/unit/core.test.ts
-pnpm vitest run -t "switches theme"
+pnpm vitest run tests/unit/app-shell.test.tsx
+pnpm vitest run -t "switches the language"
 ```
 
 What the tests cover:
@@ -34,8 +35,29 @@ What the tests cover:
 - storage: the migration order, a second migration run that changes nothing, a failing migration
   that rolls back, an unknown recorded migration, a write, close, reopen and read of sessions,
   messages and settings, a duplicate session and a message for an unknown session.
-- tokens: colour, spacing and typography values exist and match `tokens.css`.
-- shell: rendered with jsdom; panels, empty state, theme switch, `data-theme`, `localStorage`.
+- local auth: every data route rejects a missing, malformed or wrong token; the token is compared
+  through SHA-256 digests with `timingSafeEqual`; responses and SSE errors never echo the token;
+  generated tokens use a CSPRNG and are long enough; the production entry binds the constant
+  `127.0.0.1`; exact-origin CORS allows only the local Vite and Tauri origins; preflight from an
+  allowed origin needs no token; an unknown origin gets 403 without CORS headers.
+- run bridge: authenticated SSE events from the agent loop, user and assistant messages saved in
+  SQLite, a second active run gets 409, cancel returns 409 when nothing runs, client disconnect
+  aborts the run, provider failures send one safe error with no retry and no dummy key, session,
+  settings, provider list and key routes make zero provider calls, and a scan of the data folder
+  finds no dummy key.
+- host client: typed requests, bearer token header, SSE parsing of engine and error events,
+  cancel, error mapping, no retry on failure, and no browser storage writes.
+- i18n: Arabic and English keys match, Arabic is the default RTL direction, English is LTR,
+  `document.documentElement.lang` and `dir` update, and the choice persists in `penguin.lang`.
+- tokens: black and white light/dark values, contrast and CSS custom property parity; the old
+  blue accent is gone.
+- shell: rendered with jsdom; Arabic RTL default, language and theme switches, `data-theme`,
+  theme and language in `localStorage`; connection form; chat sessions, explicit send, cancel,
+  errors and no token streaming; provider settings save model and key through the fake host
+  client, clear the key input, keep the key out of DOM and browser storage, and never start a
+  run.
+- desktop CSP: `default-src 'self'`, no unsafe script, and `connect-src` limited to `'self'` and
+  `http://127.0.0.1:8787`.
 - server: `GET /health` through Fastify injection; unknown routes return 404.
 - server routes: sessions, messages and settings through a real temporary database file.
 - licence files: the package `LICENSE`, all eleven platform `LICENSE.third-party.md` files
@@ -43,9 +65,10 @@ What the tests cover:
 - CI workflow: parsed as YAML and checked for the jobs, required commands and the Windows
   installer artifact.
 
-S3 has 107 passing tests and 1 skipped Windows-only test in 15 files. S2 had 53 tests in 8 files.
-S1 had 23 tests in 5 files. The skipped test is `tests/integration/os-keychain.windows.test.ts`;
-it runs on Windows CI with a dummy value and is skipped clearly on Linux, not counted as a pass.
+S4 has **140 passing tests and 1 skipped Windows-only test in 20 test files** (19 passed files, 1
+skipped file). S3 had 107 passing and 1 skipped in 15 files; S2 had 53 tests in 8 files; S1 had 23
+tests in 5 files. The skipped test is `tests/integration/os-keychain.windows.test.ts`; it runs on
+Windows CI with a dummy value and is skipped clearly on Linux, not counted as a pass.
 
 ### Linux without Secret Service
 
@@ -54,15 +77,24 @@ built `createOsKeychainSecretStore().set`. It failed with `SecretStoreError` cod
 `secret_store.unavailable` (`Platform failure: DBus error: ...`), did not fall back, and created
 no file. The unit tests run with a fake keyring module; no test needs a real Secret Service.
 
+A manual S4 runtime check started `node apps/server/dist/index.js` on `127.0.0.1:8899` with a
+temporary data folder and a dummy `PENGUIN_ENGINE_TOKEN`. `GET /health` without a token returned
+401, with the token returned 200, and `POST /sessions` with the token returned 201. The log
+contained no token.
+
 The Playwright browser test is separate. It is not part of `pnpm test` (see
 `docs/decisions/0009-e2e-outside-default-test.md`).
 
 ## Browser end-to-end test
 
-`tests/e2e/shell.spec.ts` starts the Vite dev server on port 4173 and checks:
+`tests/e2e/shell.spec.ts` starts the Vite dev server on port 4173 and checks, without a running
+host:
 
-1. the app bar, Sessions heading and "No sessions yet" are visible;
-2. clicking the theme button changes `data-theme` on the page root.
+1. the page opens in Arabic with `lang="ar"` and `dir="rtl"`, with the Conversation, Sessions and
+   local host connection headings visible;
+2. switching language sets `lang="en"`, `dir="ltr"` and the English headings;
+3. the theme button changes `data-theme` on the page root;
+4. the Provider settings navigation shows the settings screen and the connection prompt.
 
 ### Normal Ubuntu or Windows machine
 
@@ -81,10 +113,10 @@ sudo pnpm exec playwright install --with-deps chromium
 
 On Windows, `pnpm exec playwright install chromium` is enough. WebView2 is not used by Playwright.
 
-### S1 container result
+### S1 and S3 container results
 
-The browser cannot start here because the container has no GUI shared libraries and no root
-access. Exact results:
+The browser cannot start in these containers because there are no GUI shared libraries and no
+root access. The S1 results were:
 
 | Command                                             | Exit code | Result                                         |
 | --------------------------------------------------- | --------- | ---------------------------------------------- |
@@ -101,24 +133,24 @@ libXcomposite.so.1, libXdamage.so.1, libXext.so.6, libXfixes.so.3, libXrandr.so.
 libgbm.so.1, libxcb.so.1, libxkbcommon.so.0, libasound.so.2, libatspi.so.0
 ```
 
-The spec is therefore **unexecuted**. The same checks were run by hand in a cloud browser at
-1280×800, 1440×900 and 1920×1080 in light and dark. In those views the app footer stayed at the
-bottom, the document had no scrollbar, and the theme choice survived a reload. At 900×600 the main
-area scrolled and the footer stayed fixed. These manual checks are not the Playwright test and are
-not counted as a pass for it.
+The S3 container had the same limit: `pnpm test:e2e` exited 1 because Chromium could not load
+`libglib-2.0.so.0`.
 
-### S3 container result
+### S4 container result
 
-The S3 container has the same limit: `pnpm exec playwright install chromium` exits 0,
-`pnpm exec playwright install --with-deps chromium` exits 1 (`sudo: The "no new privileges"
-flag is set`), and `pnpm test:e2e` exits 1 because Chromium cannot load `libglib-2.0.so.0`.
-This is not counted as a pass; the `e2e` CI job runs the test on Ubuntu.
+In the S4 container, `pnpm exec playwright install chromium` exited 0 and downloaded Chrome for
+Testing and the headless shell. `pnpm test:e2e` exited 1: the web server started, then the
+browser failed to launch with `error while loading shared libraries: libglib-2.0.so.0: cannot
+open shared object file`. `pnpm exec playwright install --with-deps chromium` cannot install
+system packages here because sudo has the `no new privileges` flag. The updated S4 spec is
+therefore **unexecuted here** and is not counted as a pass; the `e2e` CI job runs it on Ubuntu.
 
 ## Rules
 
 - Tests never execute generated code.
 - No test downloads a model.
-- No test calls a paid service, OpenAI or any external API. Provider tests inject a fake
-  transport and use dummy keys.
-- No real API key is in the repository, CI, a test or an environment file.
+- No test calls a paid service, OpenAI or any external API. Provider tests and S4 run-bridge
+  tests inject a fake transport or fake provider and use dummy keys.
+- No real API key or local auth token is in the repository, CI, a test, HTML, a browser bundle or
+  an environment file.
 - The only real OS keychain test runs on Windows CI and uses a test-only account and dummy value.

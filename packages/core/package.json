@@ -2,12 +2,16 @@
   "name": "@penguin/core",
   "version": "0.1.0",
   "private": true,
-  "description": "PENGUIN AI engine contracts: types, events, sessions and the tool registry interface (S1 skeleton).",
+  "description": "PENGUIN AI engine contracts: types, events, session, tool registry interface and the agent loop.",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
   "scripts": {
+    "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {

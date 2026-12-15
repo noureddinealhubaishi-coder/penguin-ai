@@ -104,3 +104,6 @@ extra browser rule, not the authentication.
   validation calls are deferred to later stages.
 - The seven S4 security rules are tested with fake providers, a fake secret store and dummy
   values: no real API key, no external network call and no paid request.
+- S4 compiles `packages/core` to `dist` and points its default export there because the server
+  imports the agent loop at runtime. TypeScript still reads source types and Vitest aliases
+  source; the agent loop and its event contract do not change.

@@ -3,27 +3,31 @@
 PENGUIN AI is a local-first AI agent and software development platform. It runs on your
 computer. No paid service is required to build or test it.
 
-This repository is the **provider layer stage (S3)**. It contains the desktop shell, a browser
+This repository is the **conversation stage (S4)**. It contains the desktop shell, a browser
 build of the same UI, a local engine host, engine contracts, the agent loop, the local SQLite
 store for sessions, messages and settings, a provider registry with an OpenAI chat completions
-adapter, and an OS keychain store for provider API keys. The UI is still not wired to the
-engine, and there are no tool implementations yet. No S3 test calls OpenAI or any paid service;
-provider tests use a fake transport and dummy keys.
+adapter, an OS keychain store for provider API keys, an authenticated SSE run bridge, and the
+conversation and provider settings screens in Arabic and English. The Node host is still run
+manually; it is not embedded in the Tauri installer. Tools, streaming tokens, Markdown and
+attachments are deferred to later stages.
+
+No S4 test calls OpenAI or any paid service. Provider tests use a fake transport and dummy keys.
 
 ## Status
 
 | Area                               | State                                                                                                                                                   |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Desktop shell (Tauri 2 + React 19) | Code present. Windows installer builds in CI. Linux build needs system libraries, see below.                                                            |
-| Browser shell (Vite)               | Builds and serves.                                                                                                                                      |
-| Local engine host (Fastify)        | `GET /health`, the session, message and settings routes, and the provider key routes.                                                                   |
+| Desktop shell (Tauri 2 + React 19) | Code present. CSP allows only the local host at `http://127.0.0.1:8787`. Windows installer builds in CI.                                                |
+| Browser shell (Vite)               | Builds and serves the same UI.                                                                                                                          |
+| Local engine host (Fastify)        | `GET /health`, session, message and settings routes, provider key routes, authenticated run bridge and cancel route. Binds `127.0.0.1` only.            |
 | Core contracts                     | Types, twelve event types, event guard, session model, tool registry, `Provider`, `Tool`, `SessionStore` and `SecretStore` ports.                       |
 | Agent loop                         | Implemented in `packages/core`: emits the events, drives provider and tools, keeps assistant `toolCalls` before tool results, handles abort and errors. |
 | Provider layer                     | `packages/providers`: registry, unified `ProviderError` codes, key redaction, OpenAI adapter over an injectable HTTP transport. No default model.       |
 | Provider keys                      | Saved only in the OS keychain (`@napi-rs/keyring@2.1.3`). Linux is pinned to Secret Service; there is no file fallback.                                 |
 | Storage                            | SQLite file in the application data directory, numbered migrations, restart-safe. Settings hold `provider.id` and `provider.model`.                     |
-| Tools                              | Interface only. No implementation.                                                                                                                      |
-| UI to engine wiring                | Not implemented. The UI does not call the engine.                                                                                                       |
+| UI to engine wiring                | Typed host client over `http://127.0.0.1:8787` with a local auth token. Chat and provider settings screens work; no provider call starts without Send.  |
+| Languages and theme                | Arabic RTL default and English LTR, with a switch. Black and white light/dark design tokens.                                                            |
+| Tools                              | Interface only. No tool implementation.                                                                                                                 |
 | CI workflow                        | Runs on every push and pull request: check, Playwright e2e, Windows installer with a Credential Manager smoke test.                                     |
 
 The repository uses the SHA-256 object format. Standard actions/checkout cannot read it, so each
@@ -65,8 +69,41 @@ pnpm dev:desktop    # Tauri window, needs the system libraries above
 The engine host creates its database in the application data directory on first start. Set
 `PENGUIN_DATA_DIR` to use another folder; the file is never written inside the repository.
 Provider keys are not stored there. They are stored in the OS keychain through
-`GET/PUT/DELETE /providers` routes. Setting `provider.id` and `provider.model` through the
-existing settings route selects the active provider; S3 registers `openai` only.
+`GET/PUT/DELETE /providers` routes.
+
+### Local auth token for the UI
+
+Every host data route requires a local token. Set the same value for the host and enter it once
+in the UI connection form. The token stays in memory only and is not put in HTML, JavaScript
+bundles, browser storage or any host response.
+
+```bash
+export PENGUIN_ENGINE_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+pnpm dev:server
+# in another terminal: pnpm dev:web (or pnpm dev:desktop)
+# paste the same token into the connection form
+```
+
+When `PENGUIN_ENGINE_TOKEN` is not set, the host generates a CSPRNG token and fails closed for the
+UI because the generated value is not printed or written anywhere. The host always binds
+`127.0.0.1`; `PENGUIN_ENGINE_HOST` is not read. CORS allows only the local Vite and Tauri origins.
+See [ADR 0015](docs/decisions/0015-run-bridge-protocol.md) and
+[ADR 0016](docs/decisions/0016-ui-host-access.md).
+
+### Conversation and provider settings
+
+1. Open **Provider settings**. Choose OpenAI, enter a model name and save the non-secret settings.
+2. Enter the API key and press **Save key**. It goes to the OS keychain route only; the input is
+   cleared and the key is never shown again. This screen does not test or call the provider.
+3. Open **Chat**, choose or create a session, type a message and press **Send**. One send starts
+   one provider request through the SSE run bridge. The user message and assistant answer are
+   saved in SQLite. **Cancel run** stops the active run; a second run for the same session gets
+   409 while the first is active.
+4. Switch language and theme from the app bar. Arabic is the default and sets `dir="rtl"`;
+   English sets `dir="ltr"`.
+
+There is no automatic retry and no word-by-word streaming. A provider error is shown once with a
+clear message and no key or token.
 
 ## Check and build
 
@@ -101,10 +138,10 @@ pnpm doctor         # Node and pnpm versions
 ```
 apps/desktop   Tauri 2 window and its Vite frontend
 apps/web       browser build of the shared shell
-apps/server    Fastify local engine host, routes, SQLite store and OS keychain adapter
+apps/server    Fastify local engine host, auth, run bridge, routes, SQLite store and OS keychain adapter
 packages/core  engine contracts, secret port, provider/tool interfaces, and the agent loop
 packages/providers  provider registry, unified errors and the OpenAI adapter
-packages/ui    design tokens, primitives and the shared AppShell
+packages/ui    design tokens, primitives, host client, i18n and the chat/settings screens
 config         ESLint flat config
 docs           architecture, development, dependency licences, licence texts and ADRs
 tests          unit, integration and e2e tests

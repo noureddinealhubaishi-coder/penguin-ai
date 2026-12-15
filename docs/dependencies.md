@@ -47,6 +47,11 @@ so the repository pins 5.9.3. See `docs/decisions/0007-typescript-5x.md`.
 | `ajv`                       | 8.20.0  | MIT               | Validate the Tauri config schema      |
 | `yaml`                      | 2.9.1   | ISC               | Parse the CI workflow in a test       |
 
+S4 adds no npm dependency. The run bridge uses Fastify and Node built-ins, the UI uses the
+existing React, Tailwind and Radix packages, and the SSE client uses the built-in `fetch` and
+`ReadableStream`. OpenAI calls still go only through the S3 provider adapter and its injectable
+transport.
+
 ## Local storage
 
 The local database adds **no npm package**. It uses the `node:sqlite` module that ships inside
