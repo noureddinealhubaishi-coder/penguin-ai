@@ -1,7 +1,10 @@
 import type { SecretStore, SessionStore } from '@penguin/core';
+import type { ProviderTransport } from '@penguin/providers';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { createProviderService } from './providers/provider-service.js';
+import { registerEngineGuards } from './auth.js';
+import { createProviderService, type ProviderService } from './providers/provider-service.js';
 import { registerProviderRoutes } from './routes-providers.js';
+import { registerRunRoutes } from './routes-runs.js';
 import { registerRoutes } from './routes.js';
 
 const ENGINE_SERVICE_NAME = 'penguin-engine';
@@ -19,14 +22,25 @@ export interface BuildServerOptions {
   readonly store?: SessionStore;
   /** When both store and secret store are set, the provider routes are registered. */
   readonly secretStore?: SecretStore;
+  /** Injectable provider service for tests; production builds it from store and secret store. */
+  readonly providerService?: ProviderService;
+  /** Injectable provider HTTP transport for run bridge tests. */
+  readonly providerTransport?: ProviderTransport;
+  /**
+   * Local authentication token. When set, every data route requires `Authorization: Bearer`.
+   * The production entry always sets one. Existing S1-S3 route tests omit it.
+   */
+  readonly authToken?: string;
 }
 
 /**
- * Builds the engine host: the health route, the local store routes when a store is given, and
- * the provider routes when a secret store is given too.
+ * Builds the engine host: local access guards, the health route, the local store routes, the
+ * provider routes and the conversation run bridge.
  */
 export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   const app = Fastify({ logger: options.logger ?? false });
+
+  registerEngineGuards(app, options.authToken);
 
   app.get('/health', async (_request, reply) => {
     return reply.header('cache-control', 'no-store').code(200).send(healthBody);
@@ -34,12 +48,18 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
 
   if (options.store) {
     registerRoutes(app, options.store);
-    if (options.secretStore) {
-      const providerService = createProviderService({
-        store: options.store,
-        secretStore: options.secretStore,
-      });
+    const providerService =
+      options.providerService ??
+      (options.secretStore
+        ? createProviderService({ store: options.store, secretStore: options.secretStore })
+        : undefined);
+    if (providerService) {
       registerProviderRoutes(app, providerService);
+      registerRunRoutes(app, {
+        store: options.store,
+        providerService,
+        ...(options.providerTransport ? { providerTransport: options.providerTransport } : {}),
+      });
     }
   }
 

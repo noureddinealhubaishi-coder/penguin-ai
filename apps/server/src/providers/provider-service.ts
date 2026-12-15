@@ -2,6 +2,7 @@ import type { Provider, SecretStore, SessionStore } from '@penguin/core';
 import {
   createDefaultProviderRegistry,
   ProviderError,
+  redactSecret,
   type ProviderConfig,
   type ProviderFactoryOptions,
   type ProviderRegistry,
@@ -139,7 +140,30 @@ export function createProviderService(options: ProviderServiceOptions): Provider
         throw new ProviderError('invalid_key', `API key is not stored for provider: ${id}`);
       }
       const config: ProviderConfig = { id, model };
-      return registry.create(config, apiKey, factoryOptions);
+      const provider = registry.create(config, apiKey, factoryOptions);
+      // Extra defense: remove the active key from any provider error message before the
+      // agent loop can put it in an event or a response.
+      return {
+        name: provider.name,
+        async complete(request) {
+          try {
+            return await provider.complete(request);
+          } catch (error) {
+            if (error instanceof ProviderError) {
+              throw new ProviderError(error.code, redactSecret(error.message, apiKey), {
+                ...(error.status !== undefined ? { status: error.status } : {}),
+              });
+            }
+            if (error instanceof Error) {
+              const message = redactSecret(error.message, apiKey);
+              const wrapped = new Error(message);
+              wrapped.name = error.name;
+              throw wrapped;
+            }
+            throw error;
+          }
+        },
+      };
     },
   };
 }
