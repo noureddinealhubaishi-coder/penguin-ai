@@ -2,6 +2,22 @@ export { AppBar } from './primitives/app-bar.js';
 export { Button } from './primitives/button.js';
 export { Panel } from './primitives/panel.js';
 export { AppShell } from './app-shell.js';
+export {
+  createHostClient,
+  DEFAULT_ENGINE_BASE_URL,
+  HostClientError,
+  type HostActiveProviderSettings,
+  type HostClient,
+  type HostClientOptions,
+  type HostFetch,
+  type HostMessage,
+  type HostProviderInfo,
+  type HostProvidersResponse,
+  type HostRunCallbacks,
+  type HostRunError,
+  type HostRunEvent,
+  type HostSession,
+} from './host-client.js';
 export { THEME_STORAGE_KEY } from './theme.js';
 export {
   THEME_NAMES,
