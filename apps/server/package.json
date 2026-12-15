@@ -2,7 +2,7 @@
   "name": "@penguin/server",
   "version": "0.1.0",
   "private": true,
-  "description": "PENGUIN AI local engine host. Health endpoint only.",
+  "description": "PENGUIN AI local engine host: health, local store, provider settings and OS secret store.",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -12,8 +12,10 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "fastify": "5.12.9",
-    "@penguin/core": "workspace:*"
+    "@napi-rs/keyring": "2.1.3",
+    "@penguin/core": "workspace:*",
+    "@penguin/providers": "workspace:*",
+    "fastify": "5.12.9"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

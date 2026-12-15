@@ -1,4 +1,5 @@
 import { buildServer } from './app.js';
+import { createOsKeychainSecretStore } from './secrets/os-keychain.js';
 import { createSqliteStore } from './storage/session-store.js';
 import { resolveDatabasePath } from './storage/paths.js';
 
@@ -15,7 +16,9 @@ if (!Number.isInteger(port) || port <= 0 || port > 65535) {
 
 const databasePath = resolveDatabasePath();
 const store = createSqliteStore(databasePath);
-const app = buildServer({ logger: true, store });
+// Lazy: the native keyring module loads on the first key operation, not at startup.
+const secretStore = createOsKeychainSecretStore();
+const app = buildServer({ logger: true, store, secretStore });
 
 app.log.info({ databasePath }, 'local database is ready');
 
