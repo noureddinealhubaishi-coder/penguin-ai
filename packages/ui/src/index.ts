@@ -20,6 +20,21 @@ export {
 } from './host-client.js';
 export { THEME_STORAGE_KEY } from './theme.js';
 export {
+  applyLanguage,
+  DEFAULT_LANGUAGE,
+  getDirection,
+  isLanguage,
+  LANGUAGES,
+  LANGUAGE_STORAGE_KEY,
+  readInitialLanguage,
+  storeLanguage,
+  translate,
+  translations,
+  type Direction,
+  type Language,
+  type TranslationKey,
+} from './i18n.js';
+export {
   THEME_NAMES,
   colorThemes,
   cssVariableName,

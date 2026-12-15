@@ -26,32 +26,34 @@ export const typography = {
   leadingNormal: '1.5',
 } as const;
 
+/** Light theme: near-white surfaces with black ink and a black accent. */
 export const lightColors = {
-  background: '#f4f6f8',
+  background: '#f7f7f5',
   surface: '#ffffff',
-  surfaceMuted: '#eef1f4',
-  border: '#d5dbe1',
-  text: '#101820',
-  textMuted: '#5a6773',
-  accent: '#0b6bcb',
+  surfaceMuted: '#f0f0ee',
+  border: '#d8d8d4',
+  text: '#0c0c0c',
+  textMuted: '#5d5d5a',
+  accent: '#111111',
   accentText: '#ffffff',
-  danger: '#b3261e',
-  focus: '#0b6bcb',
+  danger: '#b42318',
+  focus: '#111111',
 } as const;
 
 export type ColorToken = keyof typeof lightColors;
 
+/** Dark theme: near-black surfaces with white ink and a white accent. */
 export const darkColors: Record<ColorToken, string> = {
-  background: '#0b1218',
-  surface: '#121c25',
-  surfaceMuted: '#182430',
-  border: '#26323d',
-  text: '#e6edf3',
-  textMuted: '#93a1ad',
-  accent: '#4aa3ff',
-  accentText: '#06121c',
-  danger: '#ff6b6b',
-  focus: '#4aa3ff',
+  background: '#0b0b0b',
+  surface: '#151515',
+  surfaceMuted: '#202020',
+  border: '#333333',
+  text: '#f7f7f5',
+  textMuted: '#b3b3ae',
+  accent: '#f7f7f5',
+  accentText: '#0b0b0b',
+  danger: '#ff7b72',
+  focus: '#f7f7f5',
 };
 
 export const colorThemes = {

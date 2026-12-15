@@ -11,6 +11,7 @@ import {
 import { describe, expect, it } from 'vitest';
 
 const css = readFileSync(new URL('../../packages/ui/src/tokens.css', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../../packages/ui/src/tokens.ts', import.meta.url), 'utf8');
 
 describe('design tokens', () => {
   it('exports the expected spacing and typography keys', () => {
@@ -26,6 +27,17 @@ describe('design tokens', () => {
     expect(Object.keys(colorThemes)).toEqual(['light', 'dark']);
     expect(Object.keys(darkColors).sort()).toEqual(Object.keys(lightColors).sort());
     expect(darkColors.background).not.toBe(lightColors.background);
+  });
+
+  it('uses the black and white palette, not the old blue accent', () => {
+    expect(lightColors.accent).toBe('#111111');
+    expect(lightColors.accentText).toBe('#ffffff');
+    expect(darkColors.accent).toBe('#f7f7f5');
+    expect(darkColors.accentText).toBe('#0b0b0b');
+    expect(source.toLowerCase()).not.toContain('#0b6bcb');
+    expect(css.toLowerCase()).not.toContain('#0b6bcb');
+    expect(css).toContain('--pg-accent: #111111;');
+    expect(css).toContain('--pg-accent: #f7f7f5;');
   });
 
   it('maps colour tokens to CSS custom property names', () => {
