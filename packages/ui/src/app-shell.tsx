@@ -13,6 +13,7 @@ import { AppBar } from './primitives/app-bar.js';
 import { Button } from './primitives/button.js';
 import { ChatScreen } from './screens/chat-screen.js';
 import { ProviderSettings } from './screens/provider-settings.js';
+import { WorkspaceSettings } from './screens/workspace-settings.js';
 import { applyTheme, readInitialTheme, storeTheme } from './theme.js';
 import type { ThemeName } from './tokens.js';
 
@@ -32,7 +33,7 @@ export interface AppShellProps {
   readonly client?: HostClient;
 }
 
-type Screen = 'chat' | 'settings';
+type Screen = 'chat' | 'workspace' | 'settings';
 
 export function AppShell({ client }: AppShellProps = {}) {
   const storage = getLocalStorage();
@@ -100,6 +101,13 @@ export function AppShell({ client }: AppShellProps = {}) {
               onClick={() => setScreen('chat')}
             >
               {t('navChat')}
+            </Button>
+            <Button
+              variant={screen === 'workspace' ? 'primary' : 'ghost'}
+              aria-pressed={screen === 'workspace'}
+              onClick={() => setScreen('workspace')}
+            >
+              {t('navWorkspace')}
             </Button>
             <Button
               variant={screen === 'settings' ? 'primary' : 'ghost'}
@@ -171,6 +179,12 @@ export function AppShell({ client }: AppShellProps = {}) {
         {screen === 'chat' ? (
           <ChatScreen
             key={activeClient ? 'connected' : 'disconnected'}
+            client={activeClient}
+            language={language}
+          />
+        ) : screen === 'workspace' ? (
+          <WorkspaceSettings
+            key={activeClient ? 'workspace-connected' : 'workspace-disconnected'}
             client={activeClient}
             language={language}
           />
