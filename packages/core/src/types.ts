@@ -2,6 +2,23 @@ export type SessionId = string;
 
 export type IsoTimestamp = string;
 
+export type WorkspaceId = string;
+
+/** A local project folder the user registered by hand. The path is stored canonical. */
+export interface Workspace {
+  readonly id: WorkspaceId;
+  readonly name: string;
+  readonly rootPath: string;
+  readonly createdAt: IsoTimestamp;
+}
+
+/** Links one session to one registered workspace. A session has at most one workspace. */
+export interface SessionWorkspaceBinding {
+  readonly sessionId: SessionId;
+  readonly workspaceId: WorkspaceId;
+  readonly boundAt: IsoTimestamp;
+}
+
 export interface Session {
   readonly id: SessionId;
   readonly title: string;
@@ -84,6 +101,24 @@ export interface ToolCallCompletedPayload {
   readonly output: string;
 }
 
+/** What an approval request covers. S5.2 and later add the actual tool and command runs. */
+export type ApprovalKind = 'tool' | 'command';
+
+export interface ApprovalRequestedPayload {
+  readonly approvalId: string;
+  readonly runId: string;
+  readonly kind: ApprovalKind;
+  readonly summary: string;
+}
+
+export type ApprovalDecision = 'approved' | 'denied';
+
+export interface ApprovalResolvedPayload {
+  readonly approvalId: string;
+  readonly runId: string;
+  readonly decision: ApprovalDecision;
+}
+
 interface EngineEventBase<TType extends string, TPayload> {
   readonly id: string;
   readonly sessionId: SessionId;
@@ -107,6 +142,11 @@ export type ToolCallCompletedEvent = EngineEventBase<
   'tool.call.completed',
   ToolCallCompletedPayload
 >;
+export type ApprovalRequestedEvent = EngineEventBase<
+  'approval.requested',
+  ApprovalRequestedPayload
+>;
+export type ApprovalResolvedEvent = EngineEventBase<'approval.resolved', ApprovalResolvedPayload>;
 
 export type EngineEvent =
   | SessionCreatedEvent
@@ -120,7 +160,9 @@ export type EngineEvent =
   | TurnStartedEvent
   | TurnCompletedEvent
   | ToolCallStartedEvent
-  | ToolCallCompletedEvent;
+  | ToolCallCompletedEvent
+  | ApprovalRequestedEvent
+  | ApprovalResolvedEvent;
 
 export type EngineEventType = EngineEvent['type'];
 
