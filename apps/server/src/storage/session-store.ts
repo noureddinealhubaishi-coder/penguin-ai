@@ -1,9 +1,18 @@
-import type { ChatMessage, Session, SessionId, SessionStore } from '@penguin/core';
+import type {
+  ChatMessage,
+  Session,
+  SessionId,
+  SessionStore,
+  SessionWorkspaceBinding,
+  Workspace,
+  WorkspaceId,
+  WorkspaceStore,
+} from '@penguin/core';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './database.js';
 import { applyMigrations, listAppliedMigrations, type AppliedMigration } from './migrations.js';
 
-export interface SqliteStore extends SessionStore {
+export interface SqliteStore extends SessionStore, WorkspaceStore {
   readonly file: string;
   readonly appliedMigrations: () => readonly AppliedMigration[];
   readonly close: () => void;
@@ -27,6 +36,19 @@ interface SettingRow {
   readonly value: string;
 }
 
+interface WorkspaceRow {
+  readonly id: string;
+  readonly name: string;
+  readonly root_path: string;
+  readonly created_at: string;
+}
+
+interface SessionWorkspaceRow {
+  readonly session_id: string;
+  readonly workspace_id: string;
+  readonly bound_at: string;
+}
+
 function toSession(row: SessionRow): Session {
   return Object.freeze({ id: row.id, title: row.title, createdAt: row.created_at });
 }
@@ -41,6 +63,23 @@ function toMessage(row: MessageRow): ChatMessage {
     role: row.role,
     text: row.text,
     createdAt: row.created_at,
+  });
+}
+
+function toWorkspace(row: WorkspaceRow): Workspace {
+  return Object.freeze({
+    id: row.id,
+    name: row.name,
+    rootPath: row.root_path,
+    createdAt: row.created_at,
+  });
+}
+
+function toSessionWorkspace(row: SessionWorkspaceRow): SessionWorkspaceBinding {
+  return Object.freeze({
+    sessionId: row.session_id,
+    workspaceId: row.workspace_id,
+    boundAt: row.bound_at,
   });
 }
 
@@ -82,6 +121,26 @@ export function createSqliteStore(file: string): SqliteStore {
   const upsertSetting = database.prepare(
     `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  );
+  const selectWorkspace = database.prepare(
+    'SELECT id, name, root_path, created_at FROM workspaces WHERE id = ? LIMIT 1',
+  );
+  const selectWorkspaces = database.prepare(
+    'SELECT id, name, root_path, created_at FROM workspaces ORDER BY created_at ASC, id ASC',
+  );
+  const insertWorkspace = database.prepare(
+    'INSERT INTO workspaces (id, name, root_path, created_at) VALUES (?, ?, ?, ?)',
+  );
+  const deleteWorkspace = database.prepare('DELETE FROM workspaces WHERE id = ?');
+  const selectSessionWorkspace = database.prepare(
+    'SELECT session_id, workspace_id, bound_at FROM session_workspaces WHERE session_id = ? LIMIT 1',
+  );
+  const upsertSessionWorkspace = database.prepare(
+    `INSERT INTO session_workspaces (session_id, workspace_id, bound_at) VALUES (?, ?, ?)
+     ON CONFLICT (session_id) DO UPDATE SET workspace_id = excluded.workspace_id, bound_at = excluded.bound_at`,
+  );
+  const deleteSessionWorkspace = database.prepare(
+    'DELETE FROM session_workspaces WHERE session_id = ?',
   );
 
   return {
@@ -147,6 +206,63 @@ export function createSqliteStore(file: string): SqliteStore {
         throw new Error('Setting key must not be empty');
       }
       upsertSetting.run(key, value, new Date().toISOString());
+    },
+    createWorkspace(workspace: Workspace) {
+      try {
+        insertWorkspace.run(workspace.id, workspace.name, workspace.rootPath, workspace.createdAt);
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new Error(`Workspace already exists: ${workspace.id}`, { cause: error });
+        }
+        throw error;
+      }
+      return Object.freeze({
+        id: workspace.id,
+        name: workspace.name,
+        rootPath: workspace.rootPath,
+        createdAt: workspace.createdAt,
+      });
+    },
+    listWorkspaces() {
+      const rows = selectWorkspaces.all() as unknown as WorkspaceRow[];
+      return Object.freeze(rows.map(toWorkspace));
+    },
+    getWorkspace(id: WorkspaceId) {
+      const row = selectWorkspace.get(id) as unknown as WorkspaceRow | undefined;
+      return row ? toWorkspace(row) : undefined;
+    },
+    deleteWorkspace(id: WorkspaceId) {
+      const result = deleteWorkspace.run(id);
+      return Number(result.changes) > 0;
+    },
+    bindSessionWorkspace(binding: SessionWorkspaceBinding) {
+      try {
+        upsertSessionWorkspace.run(binding.sessionId, binding.workspaceId, binding.boundAt);
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new Error(`Session workspace binding failed: ${binding.sessionId}`, {
+            cause: error,
+          });
+        }
+        throw error;
+      }
+      const row = selectSessionWorkspace.get(binding.sessionId) as unknown as
+        | SessionWorkspaceRow
+        | undefined;
+      if (!row) {
+        throw new Error(`Session workspace binding was not stored: ${binding.sessionId}`);
+      }
+      return toSessionWorkspace(row);
+    },
+    getSessionWorkspace(sessionId: SessionId) {
+      const row = selectSessionWorkspace.get(sessionId) as unknown as
+        | SessionWorkspaceRow
+        | undefined;
+      return row ? toSessionWorkspace(row) : undefined;
+    },
+    unbindSessionWorkspace(sessionId: SessionId) {
+      const result = deleteSessionWorkspace.run(sessionId);
+      return Number(result.changes) > 0;
     },
     close() {
       database.close();
