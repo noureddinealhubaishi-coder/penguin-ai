@@ -50,6 +50,25 @@ function createFakeClient(overrides: Partial<HostClient> = {}): HostClient {
     setProviderKey: vi.fn(async (providerId: string) => ({ id: providerId, configured: true })),
     deleteProviderKey: vi.fn(async (providerId: string) => ({ id: providerId, configured: false })),
     setSetting: vi.fn(async () => undefined),
+    listWorkspaces: vi.fn(async () => []),
+    createWorkspace: vi.fn(async (path: string, name?: string) => ({
+      id: 'ws_new',
+      name: name && name.length > 0 ? name : 'project',
+      rootPath: path,
+      createdAt: '2026-12-20T00:00:00.000Z',
+    })),
+    deleteWorkspace: vi.fn(async () => ({ deleted: true })),
+    getSessionWorkspace: vi.fn(async () => ({ binding: null, workspace: null })),
+    bindSessionWorkspace: vi.fn(async (sessionId: string, workspaceId: string) => ({
+      binding: { sessionId, workspaceId, boundAt: '2026-12-20T00:00:00.000Z' },
+      workspace: {
+        id: workspaceId,
+        name: 'project',
+        rootPath: '/tmp/project',
+        createdAt: '2026-12-20T00:00:00.000Z',
+      },
+    })),
+    unbindSessionWorkspace: vi.fn(async () => ({ unbound: true })),
     ...overrides,
   };
 }
@@ -252,5 +271,57 @@ describe('AppShell language, theme and chat', () => {
     expect(screen.getByText('تم حذف المفتاح.')).toBeDefined();
     expect(screen.getByText('غير مهيأ')).toBeDefined();
     expect(client.run).not.toHaveBeenCalled();
+  });
+
+  it('registers a workspace from a typed path and links a session without running', async () => {
+    const created = {
+      id: 'ws_1',
+      name: 'project',
+      rootPath: '/tmp/project',
+      createdAt: '2026-12-20T00:00:00.000Z',
+    };
+    const createWorkspace = vi.fn(async () => created);
+    const bindSessionWorkspace = vi.fn(async (sessionId: string, workspaceId: string) => ({
+      binding: { sessionId, workspaceId, boundAt: '2026-12-20T00:00:10.000Z' },
+      workspace: created,
+    }));
+    const getSessionWorkspace = vi.fn(async () => ({ binding: null, workspace: null }));
+    const client = createFakeClient({
+      listWorkspaces: vi.fn(async () => []),
+      createWorkspace,
+      getSessionWorkspace,
+      bindSessionWorkspace,
+    });
+
+    render(<AppShell client={client} />);
+    await screen.findByText('First chat');
+    fireEvent.click(screen.getByRole('button', { name: 'مساحة العمل' }));
+
+    expect(await screen.findByRole('heading', { name: 'مساحة العمل' })).toBeDefined();
+    expect(screen.getByText('لا توجد مساحات عمل بعد.')).toBeDefined();
+    const pathInput = screen.getByLabelText('مسار المجلد');
+    fireEvent.change(pathInput, { target: { value: '  /tmp/project  ' } });
+    expect(createWorkspace).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'تسجيل مساحة العمل' }));
+    await waitFor(() => expect(createWorkspace).toHaveBeenCalledWith('/tmp/project'));
+    expect(await screen.findByText('تم تسجيل مساحة العمل.')).toBeDefined();
+    expect((pathInput as HTMLInputElement).value).toBe('');
+    expect(screen.getAllByText('/tmp/project').length).toBeGreaterThan(0);
+
+    await waitFor(() =>
+      expect((screen.getByLabelText('الجلسة') as HTMLSelectElement).value).toBe('ses_1'),
+    );
+    await waitFor(() =>
+      expect((screen.getByLabelText('مساحة العمل المستهدفة') as HTMLSelectElement).value).toBe(
+        'ws_1',
+      ),
+    );
+    expect(screen.getByText('لا توجد مساحة عمل مرتبطة بهذه الجلسة.')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: 'ربط مساحة العمل' }));
+    await waitFor(() => expect(bindSessionWorkspace).toHaveBeenCalledWith('ses_1', 'ws_1'));
+    expect(await screen.findByText('تم ربط الجلسة بمساحة العمل.')).toBeDefined();
+    expect(screen.getByText('مساحة العمل المرتبطة: project')).toBeDefined();
+    expect(client.run).not.toHaveBeenCalled();
+    expect(client.listProviders).not.toHaveBeenCalled();
   });
 });
