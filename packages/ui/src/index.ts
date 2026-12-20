@@ -17,6 +17,9 @@ export {
   type HostRunError,
   type HostRunEvent,
   type HostSession,
+  type HostSessionWorkspace,
+  type HostSessionWorkspaceState,
+  type HostWorkspace,
 } from './host-client.js';
 export { THEME_STORAGE_KEY } from './theme.js';
 export {

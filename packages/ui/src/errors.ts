@@ -44,6 +44,33 @@ export function describeHostError(error: unknown, language: Language): string {
         return translate(language, 'errorSecretStore');
       case 'store.failed':
         return translate(language, 'errorStore');
+      case 'workspace.path_required':
+      case 'workspace.workspace_id_required':
+        return translate(language, 'errorWorkspacePathRequired');
+      case 'workspace.already_registered':
+        return translate(language, 'errorWorkspaceAlreadyRegistered');
+      case 'workspace.not_found':
+        return translate(language, 'errorWorkspaceNotFound');
+      case 'workspace.root_invalid':
+        return translate(language, 'errorWorkspaceRootInvalid');
+      case 'workspace.root_missing':
+        return translate(language, 'errorWorkspaceRootMissing');
+      case 'path.absolute':
+        return translate(language, 'errorWorkspacePathAbsolute');
+      case 'path.traversal':
+        return translate(language, 'errorWorkspacePathTraversal');
+      case 'path.unc':
+        return translate(language, 'errorWorkspacePathUnc');
+      case 'path.nul':
+        return translate(language, 'errorWorkspacePathNul');
+      case 'path.symlink':
+        return translate(language, 'errorWorkspacePathSymlink');
+      case 'path.junction':
+        return translate(language, 'errorWorkspacePathJunction');
+      case 'path.unstable':
+        return translate(language, 'errorWorkspacePathUnstable');
+      case 'path.invalid':
+        return translate(language, 'errorWorkspacePathInvalid');
       default:
         return error.message.length > 0 ? error.message : translate(language, 'errorGeneric');
     }
