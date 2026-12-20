@@ -50,6 +50,25 @@ export const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX sessions_created_at_idx ON sessions (created_at)`,
     ],
   },
+  {
+    id: 3,
+    name: 'workspaces',
+    statements: [
+      `CREATE TABLE workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE session_workspaces (
+        session_id TEXT PRIMARY KEY REFERENCES sessions (id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+        bound_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX session_workspaces_workspace_idx ON session_workspaces (workspace_id)`,
+      `CREATE INDEX workspaces_created_at_idx ON workspaces (created_at)`,
+    ],
+  },
 ];
 
 function validateMigrations(migrations: readonly Migration[]): void {
