@@ -25,7 +25,14 @@ export type {
 export type { Tool, ToolContext, ToolResult } from './tools.js';
 export type { ChatMessage, SessionStore, StoredMessageRole } from './storage.js';
 export type { SecretStore } from './secrets.js';
+export type { WorkspaceStore } from './workspace.js';
 export type {
+  ApprovalDecision,
+  ApprovalKind,
+  ApprovalRequestedEvent,
+  ApprovalRequestedPayload,
+  ApprovalResolvedEvent,
+  ApprovalResolvedPayload,
   EngineErrorEvent,
   EngineErrorPayload,
   EngineEvent,
@@ -47,6 +54,7 @@ export type {
   SessionCreatedEvent,
   SessionCreatedPayload,
   SessionId,
+  SessionWorkspaceBinding,
   ToolCallCompletedEvent,
   ToolCallCompletedPayload,
   ToolCallStartedEvent,
@@ -58,4 +66,6 @@ export type {
   TurnStartedEvent,
   TurnStartedPayload,
   TurnStopReason,
+  Workspace,
+  WorkspaceId,
 } from './types.js';

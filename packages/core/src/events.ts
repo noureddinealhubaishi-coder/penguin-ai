@@ -13,6 +13,8 @@ export const ENGINE_EVENT_TYPES = [
   'turn.completed',
   'tool.call.started',
   'tool.call.completed',
+  'approval.requested',
+  'approval.resolved',
 ] as const satisfies readonly EngineEventType[];
 
 const eventTypeSet: ReadonlySet<string> = new Set(ENGINE_EVENT_TYPES);
