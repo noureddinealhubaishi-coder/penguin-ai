@@ -32,12 +32,25 @@ const pnpmRuns = (job: WorkflowJob | undefined): string[] =>
     .filter((run): run is string => typeof run === 'string' && run.startsWith('pnpm'));
 
 describe('CI workflow', () => {
-  it('parses as YAML with a trigger and three jobs', () => {
+  it('parses as YAML with a trigger and four jobs', () => {
     expect(workflow.on).toBeDefined();
-    expect(Object.keys(workflow.jobs)).toEqual(['check', 'e2e', 'desktop-windows']);
+    expect(Object.keys(workflow.jobs)).toEqual([
+      'check',
+      'e2e',
+      'path-guard-windows',
+      'desktop-windows',
+    ]);
     expect(workflow.jobs['check']?.['runs-on']).toBe('ubuntu-latest');
     expect(workflow.jobs['e2e']?.['runs-on']).toBe('ubuntu-latest');
+    expect(workflow.jobs['path-guard-windows']?.['runs-on']).toBe('windows-2022');
     expect(workflow.jobs['desktop-windows']?.['runs-on']).toBe('windows-latest');
+  });
+
+  it('runs the path guard tests on real Windows, including NTFS junctions', () => {
+    expect(pnpmRuns(workflow.jobs['path-guard-windows'])).toEqual([
+      'pnpm install --frozen-lockfile',
+      'pnpm vitest run tests/unit/path-guard.test.ts --reporter=verbose',
+    ]);
   });
 
   it('runs the required checks in order on Ubuntu', () => {
