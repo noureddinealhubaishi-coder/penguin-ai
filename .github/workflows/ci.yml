@@ -102,6 +102,40 @@ jobs:
             playwright-report/
           if-no-files-found: ignore
 
+  path-guard-windows:
+    name: Windows path guard (real NTFS junctions)
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$PWD"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}" || git fetch -q --depth=1 origin "${GITHUB_REF}"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run path guard tests on Windows
+        run: pnpm vitest run tests/unit/path-guard.test.ts --reporter=verbose
+
   desktop-windows:
     name: Windows desktop installer
     runs-on: windows-latest
