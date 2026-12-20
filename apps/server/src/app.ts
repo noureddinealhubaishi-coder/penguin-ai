@@ -6,6 +6,8 @@ import { createProviderService, type ProviderService } from './providers/provide
 import { registerProviderRoutes } from './routes-providers.js';
 import { registerRunRoutes } from './routes-runs.js';
 import { registerRoutes } from './routes.js';
+import { registerWorkspaceRoutes } from './routes-workspaces.js';
+import { createWorkspaceService, isWorkspaceStore } from './workspaces/workspace-service.js';
 
 const ENGINE_SERVICE_NAME = 'penguin-engine';
 const ENGINE_PHASE = 'S1';
@@ -48,6 +50,9 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
 
   if (options.store) {
     registerRoutes(app, options.store);
+    if (isWorkspaceStore(options.store)) {
+      registerWorkspaceRoutes(app, createWorkspaceService({ store: options.store }));
+    }
     const providerService =
       options.providerService ??
       (options.secretStore
