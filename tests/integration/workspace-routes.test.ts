@@ -343,6 +343,73 @@ describe('workspace routes', () => {
     ).toEqual({ binding: null, workspace: null });
   });
 
+  it('keeps an unbound session on the S4 routes and reports no workspace', async () => {
+    const created = await app.inject({
+      method: 'POST',
+      url: '/sessions',
+      headers: auth,
+      payload: { title: 'S4 session' },
+    });
+    expect(created.statusCode).toBe(201);
+    const session = (created.json() as { session: { id: string } }).session;
+
+    const workspace = await app.inject({
+      method: 'GET',
+      url: `/sessions/${session.id}/workspace`,
+      headers: auth,
+    });
+    expect(workspace.statusCode).toBe(200);
+    expect(workspace.json()).toEqual({ binding: null, workspace: null });
+
+    const message = await app.inject({
+      method: 'POST',
+      url: `/sessions/${session.id}/messages`,
+      headers: auth,
+      payload: { text: 'Hello' },
+    });
+    expect(message.statusCode).toBe(201);
+
+    const detail = await app.inject({
+      method: 'GET',
+      url: `/sessions/${session.id}`,
+      headers: auth,
+    });
+    expect(detail.statusCode).toBe(200);
+    const body = detail.json() as {
+      session: Record<string, unknown>;
+      messages: Array<{ text: string }>;
+    };
+    expect(Object.keys(body.session)).toEqual(['id', 'title', 'createdAt']);
+    expect(body.messages.map((entry) => entry.text)).toEqual(['Hello']);
+
+    const list = await app.inject({ method: 'GET', url: '/sessions', headers: auth });
+    expect(list.statusCode).toBe(200);
+    expect(
+      (list.json() as { sessions: Array<{ id: string }> }).sessions.map((entry) => entry.id),
+    ).toContain(session.id);
+
+    // Registering a workspace does not attach it to an unbound session.
+    const registered = await app.inject({
+      method: 'POST',
+      url: '/workspaces',
+      headers: auth,
+      payload: { path: projectA },
+    });
+    expect(registered.statusCode).toBe(201);
+    const after = await app.inject({
+      method: 'GET',
+      url: `/sessions/${session.id}`,
+      headers: auth,
+    });
+    expect(after.json()).toEqual(body);
+    const workspaceAfter = await app.inject({
+      method: 'GET',
+      url: `/sessions/${session.id}/workspace`,
+      headers: auth,
+    });
+    expect(workspaceAfter.json()).toEqual({ binding: null, workspace: null });
+  });
+
   it('keeps registered workspaces after a restart', async () => {
     const created = await app.inject({
       method: 'POST',
