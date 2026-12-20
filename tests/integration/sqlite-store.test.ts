@@ -45,6 +45,7 @@ describe('migrations', () => {
     expect(applied.map((entry) => entry.id)).toEqual(MIGRATIONS.map((entry) => entry.id));
     expect(applied[0]).toEqual({ id: 1, name: 'initial-schema' });
     expect(applied[1]).toEqual({ id: 2, name: 'message-order-index' });
+    expect(applied[2]).toEqual({ id: 3, name: 'workspaces' });
     expect(listAppliedMigrations(database)).toEqual(applied);
     database.close();
   });
@@ -56,7 +57,7 @@ describe('migrations', () => {
     const second = applyMigrations(database);
 
     expect(second).toEqual([]);
-    expect(listAppliedMigrations(database).map((entry) => entry.id)).toEqual([1, 2]);
+    expect(listAppliedMigrations(database).map((entry) => entry.id)).toEqual([1, 2, 3]);
     database.close();
   });
 
@@ -108,7 +109,7 @@ describe('sqlite store', () => {
     const store = createSqliteStore(databaseFile);
 
     expect(store.file).toBe(databaseFile);
-    expect(store.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2]);
+    expect(store.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2, 3]);
     store.close();
   });
 
@@ -129,7 +130,7 @@ describe('sqlite store', () => {
       { ...message, id: 'msg_2', role: 'assistant', text: 'Hello back' },
     ]);
     expect(second.getSetting('theme')).toBe('dark');
-    expect(second.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2]);
+    expect(second.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2, 3]);
     second.close();
   });
 
@@ -154,6 +155,69 @@ describe('sqlite store', () => {
     );
     expect(store.listMessages('ses_1')).toEqual([]);
     store.close();
+  });
+
+  it('creates the workspace tables and links sessions in migration 3', () => {
+    const store = createSqliteStore(databaseFile);
+    const database = openDatabase(databaseFile);
+    const columns = (table: string): string[] =>
+      (
+        database.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{
+          name: string;
+        }>
+      ).map((column) => column.name);
+
+    expect(columns('workspaces')).toEqual(['id', 'name', 'root_path', 'created_at']);
+    expect(columns('session_workspaces')).toEqual(['session_id', 'workspace_id', 'bound_at']);
+    const indexes = (
+      database
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%workspace%' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .all() as unknown as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(indexes).toEqual(['session_workspaces_workspace_idx', 'workspaces_created_at_idx']);
+    database.close();
+    store.close();
+  });
+
+  it('keeps workspaces and session bindings after a restart and removes bindings with the workspace', () => {
+    const first = createSqliteStore(databaseFile);
+    first.createSession(session);
+    const workspace = {
+      id: 'ws_1',
+      name: 'Project',
+      rootPath: '/tmp/project',
+      createdAt: '2026-12-20T00:00:00.000Z',
+    } as const;
+    expect(first.createWorkspace(workspace)).toEqual(workspace);
+    expect(() => first.createWorkspace(workspace)).toThrow('Workspace already exists: ws_1');
+    const binding = {
+      sessionId: 'ses_1',
+      workspaceId: 'ws_1',
+      boundAt: '2026-12-20T00:00:01.000Z',
+    } as const;
+    expect(first.bindSessionWorkspace(binding)).toEqual(binding);
+    expect(() =>
+      first.bindSessionWorkspace({ ...binding, sessionId: 'ses_missing' }),
+    ).toThrow('FOREIGN KEY constraint failed');
+    first.close();
+
+    const second = createSqliteStore(databaseFile);
+    expect(second.listWorkspaces()).toEqual([workspace]);
+    expect(second.getWorkspace('ws_1')).toEqual(workspace);
+    expect(second.getWorkspace('ws_missing')).toBeUndefined();
+    expect(second.getSessionWorkspace('ses_1')).toEqual(binding);
+
+    const rebinding = { ...binding, boundAt: '2026-12-20T00:00:02.000Z' };
+    expect(second.bindSessionWorkspace(rebinding)).toEqual(rebinding);
+    expect(second.unbindSessionWorkspace('ses_1')).toBe(true);
+    expect(second.unbindSessionWorkspace('ses_1')).toBe(false);
+    second.bindSessionWorkspace(rebinding);
+    expect(second.deleteWorkspace('ws_1')).toBe(true);
+    expect(second.deleteWorkspace('ws_1')).toBe(false);
+    expect(second.getSessionWorkspace('ses_1')).toBeUndefined();
+    second.close();
   });
 
   it('updates a setting in place and reads an empty value back', () => {
