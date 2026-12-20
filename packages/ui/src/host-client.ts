@@ -29,6 +29,24 @@ export interface HostProvidersResponse {
   readonly active: HostActiveProviderSettings;
 }
 
+export interface HostWorkspace {
+  readonly id: string;
+  readonly name: string;
+  readonly rootPath: string;
+  readonly createdAt: string;
+}
+
+export interface HostSessionWorkspace {
+  readonly sessionId: string;
+  readonly workspaceId: string;
+  readonly boundAt: string;
+}
+
+export interface HostSessionWorkspaceState {
+  readonly binding: HostSessionWorkspace | null;
+  readonly workspace: HostWorkspace | null;
+}
+
 export interface HostRunError {
   readonly code: string;
   readonly message: string;
@@ -71,6 +89,15 @@ export interface HostClient {
   readonly setProviderKey: (providerId: string, apiKey: string) => Promise<HostProviderInfo>;
   readonly deleteProviderKey: (providerId: string) => Promise<HostProviderInfo>;
   readonly setSetting: (key: string, value: string) => Promise<void>;
+  readonly listWorkspaces: () => Promise<readonly HostWorkspace[]>;
+  readonly createWorkspace: (path: string, name?: string) => Promise<HostWorkspace>;
+  readonly deleteWorkspace: (id: string) => Promise<{ readonly deleted: boolean }>;
+  readonly getSessionWorkspace: (sessionId: string) => Promise<HostSessionWorkspaceState>;
+  readonly bindSessionWorkspace: (
+    sessionId: string,
+    workspaceId: string,
+  ) => Promise<{ readonly binding: HostSessionWorkspace; readonly workspace: HostWorkspace }>;
+  readonly unbindSessionWorkspace: (sessionId: string) => Promise<{ readonly unbound: boolean }>;
 }
 
 /**
@@ -157,6 +184,43 @@ function readProvider(value: unknown): HostProviderInfo {
     throw new HostClientError('host.invalid_response', 'Host returned an invalid provider');
   }
   return { id: value['id'], configured: value['configured'] };
+}
+
+function readWorkspace(value: unknown): HostWorkspace {
+  if (!isRecord(value)) {
+    throw new HostClientError('host.invalid_response', 'Host returned an invalid workspace');
+  }
+  const { id, name, rootPath, createdAt } = value;
+  if (
+    typeof id !== 'string' ||
+    typeof name !== 'string' ||
+    typeof rootPath !== 'string' ||
+    typeof createdAt !== 'string'
+  ) {
+    throw new HostClientError('host.invalid_response', 'Host returned an invalid workspace');
+  }
+  return { id, name, rootPath, createdAt };
+}
+
+function readSessionWorkspace(value: unknown): HostSessionWorkspace {
+  if (!isRecord(value)) {
+    throw new HostClientError(
+      'host.invalid_response',
+      'Host returned an invalid workspace binding',
+    );
+  }
+  const { sessionId, workspaceId, boundAt } = value;
+  if (
+    typeof sessionId !== 'string' ||
+    typeof workspaceId !== 'string' ||
+    typeof boundAt !== 'string'
+  ) {
+    throw new HostClientError(
+      'host.invalid_response',
+      'Host returned an invalid workspace binding',
+    );
+  }
+  return { sessionId, workspaceId, boundAt };
 }
 
 function isHostRunEvent(value: unknown): value is HostRunEvent {
@@ -465,6 +529,85 @@ export function createHostClient(options: HostClientOptions): HostClient {
         method: 'PUT',
         body: JSON.stringify({ value }),
       });
+    },
+    async listWorkspaces() {
+      const body = await requestJson<unknown>('/workspaces');
+      if (!isRecord(body) || !Array.isArray(body['workspaces'])) {
+        throw new HostClientError(
+          'host.invalid_response',
+          'Host returned an invalid workspace list',
+        );
+      }
+      return body['workspaces'].map(readWorkspace);
+    },
+    async createWorkspace(path, name) {
+      const payload = name && name.trim().length > 0 ? { path, name } : { path };
+      const body = await requestJson<unknown>('/workspaces', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (!isRecord(body)) {
+        throw new HostClientError('host.invalid_response', 'Host returned an invalid workspace');
+      }
+      return readWorkspace(body['workspace']);
+    },
+    async deleteWorkspace(id) {
+      const body = await requestJson<unknown>(`/workspaces/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      if (!isRecord(body) || typeof body['deleted'] !== 'boolean') {
+        throw new HostClientError(
+          'host.invalid_response',
+          'Host returned an invalid workspace delete result',
+        );
+      }
+      return { deleted: body['deleted'] };
+    },
+    async getSessionWorkspace(sessionId) {
+      const body = await requestJson<unknown>(
+        `/sessions/${encodeURIComponent(sessionId)}/workspace`,
+      );
+      if (!isRecord(body)) {
+        throw new HostClientError(
+          'host.invalid_response',
+          'Host returned an invalid workspace binding',
+        );
+      }
+      const binding = body['binding'] === null ? null : readSessionWorkspace(body['binding']);
+      const workspace = body['workspace'] === null ? null : readWorkspace(body['workspace']);
+      return { binding, workspace };
+    },
+    async bindSessionWorkspace(sessionId, workspaceId) {
+      const body = await requestJson<unknown>(
+        `/sessions/${encodeURIComponent(sessionId)}/workspace`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ workspaceId }),
+        },
+      );
+      if (!isRecord(body)) {
+        throw new HostClientError(
+          'host.invalid_response',
+          'Host returned an invalid workspace binding',
+        );
+      }
+      return {
+        binding: readSessionWorkspace(body['binding']),
+        workspace: readWorkspace(body['workspace']),
+      };
+    },
+    async unbindSessionWorkspace(sessionId) {
+      const body = await requestJson<unknown>(
+        `/sessions/${encodeURIComponent(sessionId)}/workspace`,
+        { method: 'DELETE' },
+      );
+      if (!isRecord(body) || typeof body['unbound'] !== 'boolean') {
+        throw new HostClientError(
+          'host.invalid_response',
+          'Host returned an invalid workspace unbind result',
+        );
+      }
+      return { unbound: body['unbound'] };
     },
   };
 }
