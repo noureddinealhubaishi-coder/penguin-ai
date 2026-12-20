@@ -114,26 +114,30 @@ describe('resolveWorkspacePath: forbidden inputs', () => {
   });
 });
 
+// On Windows, Node reports both symlinks and NTFS junctions as symbolic links, so the guard
+// rejects every link with `path.junction`. On POSIX it rejects links with `path.symlink`.
+const linkErrorCode = process.platform === 'win32' ? 'path.junction' : 'path.symlink';
+
 describe('resolveWorkspacePath: symbolic links', () => {
   it('rejects a file symlink that points outside the workspace', () => {
     symlinkSync(join(outside, 'secret.txt'), join(root, 'link.txt'));
-    expectPathError(() => resolveWorkspacePath(root, 'link.txt'), 'path.symlink');
-    expectPathError(() => resolveWorkspacePath(root, 'link.txt/child'), 'path.symlink');
+    expectPathError(() => resolveWorkspacePath(root, 'link.txt'), linkErrorCode);
+    expectPathError(() => resolveWorkspacePath(root, 'link.txt/child'), linkErrorCode);
   });
 
   it('rejects a directory symlink that points outside or inside the workspace', () => {
     symlinkSync(outside, join(root, 'outside-link'));
     symlinkSync(join(root, 'src'), join(root, 'inside-link'));
-    expectPathError(() => resolveWorkspacePath(root, 'outside-link/secret.txt'), 'path.symlink');
-    expectPathError(() => resolveWorkspacePath(root, 'outside-link'), 'path.symlink');
-    expectPathError(() => resolveWorkspacePath(root, 'inside-link/a.txt'), 'path.symlink');
+    expectPathError(() => resolveWorkspacePath(root, 'outside-link/secret.txt'), linkErrorCode);
+    expectPathError(() => resolveWorkspacePath(root, 'outside-link'), linkErrorCode);
+    expectPathError(() => resolveWorkspacePath(root, 'inside-link/a.txt'), linkErrorCode);
   });
 
   it('rejects a nested symlink even when the final target does not exist', () => {
     symlinkSync(outside, join(root, 'src', 'nested-link'));
     expectPathError(
       () => resolveWorkspacePath(root, 'src/nested-link/new-file.txt'),
-      'path.symlink',
+      linkErrorCode,
     );
   });
 });
