@@ -1,8 +1,10 @@
 import type { SecretStore, SessionStore } from '@penguin/core';
 import type { ProviderTransport } from '@penguin/providers';
 import Fastify, { type FastifyInstance } from 'fastify';
+import { createApprovalBroker, type ApprovalBroker } from './approvals/approval-broker.js';
 import { registerEngineGuards } from './auth.js';
 import { createProviderService, type ProviderService } from './providers/provider-service.js';
+import { registerApprovalRoutes } from './routes-approvals.js';
 import { registerProviderRoutes } from './routes-providers.js';
 import { registerRunRoutes } from './routes-runs.js';
 import { registerRoutes } from './routes.js';
@@ -32,6 +34,8 @@ export interface BuildServerOptions {
   readonly providerService?: ProviderService;
   /** Injectable provider HTTP transport for run bridge tests. */
   readonly providerTransport?: ProviderTransport;
+  /** Injectable approval broker; production creates one in-memory broker per server. */
+  readonly approvalBroker?: ApprovalBroker;
   /**
    * Local authentication token. When set, every data route requires `Authorization: Bearer`.
    * The production entry always sets one. Existing S1-S3 route tests omit it.
@@ -65,10 +69,16 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
         ? createProviderService({ store: options.store, secretStore: options.secretStore })
         : undefined);
     if (providerService) {
+      const approvalBroker = options.approvalBroker ?? createApprovalBroker();
+      app.addHook('onClose', async () => {
+        approvalBroker.cancelAll();
+      });
       registerProviderRoutes(app, providerService);
+      registerApprovalRoutes(app, { store: options.store, broker: approvalBroker });
       registerRunRoutes(app, {
         store: options.store,
         providerService,
+        approvalBroker,
         ...(workspaceService ? { workspaceService } : {}),
         ...(options.providerTransport ? { providerTransport: options.providerTransport } : {}),
       });
