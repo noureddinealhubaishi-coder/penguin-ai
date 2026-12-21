@@ -43,6 +43,7 @@ describe('migrations', () => {
     const applied = applyMigrations(database);
 
     expect(applied.map((entry) => entry.id)).toEqual(MIGRATIONS.map((entry) => entry.id));
+    expect(MIGRATIONS.map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
     expect(applied[0]).toEqual({ id: 1, name: 'initial-schema' });
     expect(applied[1]).toEqual({ id: 2, name: 'message-order-index' });
     expect(applied[2]).toEqual({ id: 3, name: 'workspaces' });
@@ -210,9 +211,9 @@ describe('sqlite store', () => {
       boundAt: '2026-12-20T00:00:01.000Z',
     } as const;
     expect(first.bindSessionWorkspace(binding)).toEqual(binding);
-    expect(() =>
-      first.bindSessionWorkspace({ ...binding, sessionId: 'ses_missing' }),
-    ).toThrow('FOREIGN KEY constraint failed');
+    expect(() => first.bindSessionWorkspace({ ...binding, sessionId: 'ses_missing' })).toThrow(
+      'FOREIGN KEY constraint failed',
+    );
     first.close();
 
     const second = createSqliteStore(databaseFile);
@@ -277,13 +278,7 @@ describe('sqlite store', () => {
         toolName: 'fs_read',
       },
     ]);
-    expect(Object.keys(stored[0] ?? {})).toEqual([
-      'id',
-      'sessionId',
-      'role',
-      'text',
-      'createdAt',
-    ]);
+    expect(Object.keys(stored[0] ?? {})).toEqual(['id', 'sessionId', 'role', 'text', 'createdAt']);
     expect(Object.keys(stored[1] ?? {})).not.toContain('toolCallId');
     expect(Object.keys(stored[1] ?? {})).not.toContain('toolName');
     expect(Object.keys(stored[2] ?? {})).not.toContain('toolCalls');
