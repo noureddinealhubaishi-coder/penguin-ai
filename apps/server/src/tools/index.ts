@@ -11,4 +11,8 @@ export {
   type WorkspaceReadToolsOptions,
   type WorkspaceToolErrorCode,
 } from './file-tools.js';
-export { isSensitiveWorkspacePath } from './sensitive.js';
+export {
+  isAlwaysBlockedWorkspacePath,
+  isApprovalSensitiveWorkspacePath,
+  isSensitiveWorkspacePath,
+} from './sensitive.js';

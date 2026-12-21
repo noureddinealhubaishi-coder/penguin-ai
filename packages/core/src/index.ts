@@ -23,7 +23,17 @@ export type {
   ProviderResponse,
   ProviderToolCall,
 } from './provider.js';
-export type { Tool, ToolContext, ToolResult } from './tools.js';
+export type {
+  ApprovalRequest,
+  ApprovalRequestContext,
+  ApprovalResolver,
+  ApprovalStatus,
+  ApprovalTicket,
+  RequestApproval,
+  Tool,
+  ToolContext,
+  ToolResult,
+} from './tools.js';
 export type { ChatMessage, SessionStore, StoredMessageRole } from './storage.js';
 export type { SecretStore } from './secrets.js';
 export type { WorkspaceStore } from './workspace.js';

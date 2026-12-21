@@ -1,5 +1,12 @@
 import type { Provider, ProviderMessage, ProviderResponse, ProviderToolCall } from './provider.js';
-import type { Tool, ToolContext, ToolResult } from './tools.js';
+import type {
+  ApprovalResolver,
+  ApprovalStatus,
+  RequestApproval,
+  Tool,
+  ToolContext,
+  ToolResult,
+} from './tools.js';
 import type {
   EngineEvent,
   EngineEventType,
@@ -70,6 +77,12 @@ export interface AgentLoopOptions {
    * here.
    */
   readonly onTranscript?: (message: AgentTranscriptMessage) => void;
+  /**
+   * Host approval hook. When set, every tool context gets `requestApproval`, which emits
+   * `approval.requested` with the stable contract, waits for the result and then emits
+   * `approval.resolved`. When omitted, tools get no `requestApproval` and keep their old block.
+   */
+  readonly resolveApproval?: ApprovalResolver;
   readonly now?: () => Date;
   readonly createId?: () => string;
 }
@@ -104,6 +117,48 @@ function errorMessage(error: unknown): string {
   return 'Unknown error';
 }
 
+/**
+ * Waits for the approval result, but settles as `cancelled` as soon as the run signal aborts.
+ * The loop must not hang when a host resolver does not watch the signal itself.
+ */
+function waitForApproval(
+  result: Promise<ApprovalStatus>,
+  signal: AbortSignal | undefined,
+): Promise<ApprovalStatus> {
+  if (!signal) {
+    return result;
+  }
+  if (signal.aborted) {
+    return Promise.resolve('cancelled');
+  }
+  return new Promise<ApprovalStatus>((resolve) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (!settled) {
+        settled = true;
+        resolve('cancelled');
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    result.then(
+      (status) => {
+        signal.removeEventListener('abort', onAbort);
+        if (!settled) {
+          settled = true;
+          resolve(status);
+        }
+      },
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        if (!settled) {
+          settled = true;
+          resolve('denied');
+        }
+      },
+    );
+  });
+}
+
 function toDefinition(tool: Tool): ToolDefinition {
   return {
     name: tool.name,
@@ -128,6 +183,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const createId = options.createId ?? randomSuffix;
   const onEvent = options.onEvent ?? (() => undefined);
   const onTranscript = options.onTranscript ?? (() => undefined);
+  const resolveApproval = options.resolveApproval;
   const toolDefinitions = tools.map(toDefinition);
 
   function emit(sessionId: SessionId, type: EngineEventType, payload: unknown): void {
@@ -246,11 +302,39 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         if (!tool) {
           result = { ok: false, content: `Unknown tool: ${call.name}` };
         } else {
+          const requestApproval: RequestApproval | undefined = resolveApproval
+            ? async (request) => {
+                if (isAborted(input.signal)) {
+                  return 'cancelled';
+                }
+                const ticket = resolveApproval(request, {
+                  sessionId,
+                  runId,
+                  callId: call.id,
+                  ...(input.signal ? { signal: input.signal } : {}),
+                });
+                emit(sessionId, 'approval.requested', {
+                  approvalId: ticket.approvalId,
+                  runId,
+                  kind: request.kind,
+                  summary: request.summary,
+                });
+                const status = await waitForApproval(ticket.result, input.signal);
+                emit(sessionId, 'approval.resolved', {
+                  approvalId: ticket.approvalId,
+                  runId,
+                  decision: status === 'approved' ? 'approved' : 'denied',
+                });
+                return status;
+              }
+            : undefined;
           const context: ToolContext = {
             sessionId,
             runId,
             turnId,
+            callId: call.id,
             ...(input.signal ? { signal: input.signal } : {}),
+            ...(requestApproval ? { requestApproval } : {}),
           };
           try {
             result = await tool.run(call.input, context);
