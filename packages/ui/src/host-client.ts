@@ -47,6 +47,31 @@ export interface HostSessionWorkspaceState {
   readonly workspace: HostWorkspace | null;
 }
 
+export type HostApprovalKind = 'tool' | 'command';
+
+export type HostApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+
+export type HostApprovalDecision = 'approved' | 'denied';
+
+export interface HostApproval {
+  readonly approvalId: string;
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly callId: string;
+  readonly toolName: string;
+  readonly kind: HostApprovalKind;
+  readonly action: string;
+  readonly path?: string;
+  readonly reason: string;
+  readonly reasonCode: string;
+  readonly summary: string;
+  readonly status: HostApprovalStatus;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly resolvedAt?: string;
+  readonly decision?: HostApprovalDecision;
+}
+
 export interface HostRunError {
   readonly code: string;
   readonly message: string;
@@ -98,6 +123,12 @@ export interface HostClient {
     workspaceId: string,
   ) => Promise<{ readonly binding: HostSessionWorkspace; readonly workspace: HostWorkspace }>;
   readonly unbindSessionWorkspace: (sessionId: string) => Promise<{ readonly unbound: boolean }>;
+  readonly getApproval: (sessionId: string, approvalId: string) => Promise<HostApproval>;
+  readonly decideApproval: (
+    sessionId: string,
+    approvalId: string,
+    decision: HostApprovalDecision,
+  ) => Promise<HostApproval>;
 }
 
 /**
@@ -221,6 +252,94 @@ function readSessionWorkspace(value: unknown): HostSessionWorkspace {
     );
   }
   return { sessionId, workspaceId, boundAt };
+}
+
+function isHostApprovalKind(value: unknown): value is HostApprovalKind {
+  return value === 'tool' || value === 'command';
+}
+
+function isHostApprovalStatus(value: unknown): value is HostApprovalStatus {
+  return (
+    value === 'pending' ||
+    value === 'approved' ||
+    value === 'denied' ||
+    value === 'expired' ||
+    value === 'cancelled'
+  );
+}
+
+function isHostApprovalDecision(value: unknown): value is HostApprovalDecision {
+  return value === 'approved' || value === 'denied';
+}
+
+function readApproval(value: unknown): HostApproval {
+  const invalid = (): HostClientError =>
+    new HostClientError('host.invalid_response', 'Host returned an invalid approval');
+  if (!isRecord(value)) {
+    throw invalid();
+  }
+  const {
+    approvalId,
+    sessionId,
+    runId,
+    callId,
+    toolName,
+    kind,
+    action,
+    reason,
+    reasonCode,
+    summary,
+    status,
+    createdAt,
+    expiresAt,
+  } = value;
+  if (
+    typeof approvalId !== 'string' ||
+    typeof sessionId !== 'string' ||
+    typeof runId !== 'string' ||
+    typeof callId !== 'string' ||
+    typeof toolName !== 'string' ||
+    !isHostApprovalKind(kind) ||
+    typeof action !== 'string' ||
+    typeof reason !== 'string' ||
+    typeof reasonCode !== 'string' ||
+    typeof summary !== 'string' ||
+    !isHostApprovalStatus(status) ||
+    typeof createdAt !== 'string' ||
+    typeof expiresAt !== 'string'
+  ) {
+    throw invalid();
+  }
+  const path = value['path'];
+  const resolvedAt = value['resolvedAt'];
+  const decision = value['decision'];
+  if (path !== undefined && typeof path !== 'string') {
+    throw invalid();
+  }
+  if (resolvedAt !== undefined && typeof resolvedAt !== 'string') {
+    throw invalid();
+  }
+  if (decision !== undefined && !isHostApprovalDecision(decision)) {
+    throw invalid();
+  }
+  return {
+    approvalId,
+    sessionId,
+    runId,
+    callId,
+    toolName,
+    kind,
+    action,
+    ...(path !== undefined ? { path } : {}),
+    reason,
+    reasonCode,
+    summary,
+    status,
+    createdAt,
+    expiresAt,
+    ...(resolvedAt !== undefined ? { resolvedAt } : {}),
+    ...(decision !== undefined ? { decision } : {}),
+  };
 }
 
 function isHostRunEvent(value: unknown): value is HostRunEvent {
@@ -608,6 +727,28 @@ export function createHostClient(options: HostClientOptions): HostClient {
         );
       }
       return { unbound: body['unbound'] };
+    },
+    async getApproval(sessionId, approvalId) {
+      const body = await requestJson<unknown>(
+        `/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`,
+      );
+      if (!isRecord(body)) {
+        throw new HostClientError('host.invalid_response', 'Host returned an invalid approval');
+      }
+      return readApproval(body['approval']);
+    },
+    async decideApproval(sessionId, approvalId, decision) {
+      const body = await requestJson<unknown>(
+        `/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}/decision`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ decision }),
+        },
+      );
+      if (!isRecord(body)) {
+        throw new HostClientError('host.invalid_response', 'Host returned an invalid approval');
+      }
+      return readApproval(body['approval']);
     },
   };
 }
