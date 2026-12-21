@@ -15,21 +15,21 @@ version.
 
 ## Commands
 
-| Command | What it does |
-| --- | --- |
-| `pnpm dev` | Runs all package `dev` scripts through Turborepo |
-| `pnpm dev:web` | Browser shell on port 5173 |
-| `pnpm dev:server` | Engine host on port 8787 |
-| `pnpm dev:desktop` | Tauri window (uses port 5174 for the frontend) |
-| `pnpm check:tauri-config` | Validate the Tauri config against the vendored JSON schema |
-| `pnpm typecheck` | `tsc --noEmit` in every package, then the tests config |
-| `pnpm lint` | ESLint flat config over the repository |
-| `pnpm test` | Vitest unit and integration tests |
-| `pnpm test:e2e` | Playwright browser test; install browsers first |
-| `pnpm build` | Vite builds for web and desktop frontend, `tsc` for the server |
-| `pnpm desktop:build` | Tauri bundle; requires Rust and system GUI libraries |
-| `pnpm format` / `pnpm format:check` | Prettier |
-| `pnpm icons` | Regenerates desktop icons from `scripts/make-icons.mjs` |
+| Command                             | What it does                                                   |
+| ----------------------------------- | -------------------------------------------------------------- |
+| `pnpm dev`                          | Runs all package `dev` scripts through Turborepo               |
+| `pnpm dev:web`                      | Browser shell on port 5173                                     |
+| `pnpm dev:server`                   | Engine host on port 8787                                       |
+| `pnpm dev:desktop`                  | Tauri window (uses port 5174 for the frontend)                 |
+| `pnpm check:tauri-config`           | Validate the Tauri config against the vendored JSON schema     |
+| `pnpm typecheck`                    | `tsc --noEmit` in every package, then the tests config         |
+| `pnpm lint`                         | ESLint flat config over the repository                         |
+| `pnpm test`                         | Vitest unit and integration tests                              |
+| `pnpm test:e2e`                     | Playwright browser test; install browsers first                |
+| `pnpm build`                        | Vite builds for web and desktop frontend, `tsc` for the server |
+| `pnpm desktop:build`                | Tauri bundle; requires Rust and system GUI libraries           |
+| `pnpm format` / `pnpm format:check` | Prettier                                                       |
+| `pnpm icons`                        | Regenerates desktop icons from `scripts/make-icons.mjs`        |
 
 ## Run one test
 
@@ -113,6 +113,9 @@ The local engine exposes routes on `127.0.0.1`. Every data route requires
 - `DELETE /providers/:id/key`: deletes the key.
 - `POST /sessions/:id/runs` with `{ "text": "..." }`: starts one run and streams SSE events.
 - `POST /sessions/:id/runs/cancel`: aborts the active run for the session.
+- `GET /sessions/:id/approvals/:approvalId`: returns one approval request for its session.
+- `POST /sessions/:id/approvals/:approvalId/decision` with `{ "decision": "approved" }` or
+  `denied`: makes the one atomic decision; a second call returns 409 `approval.already_resolved`.
 
 Key entry names are `provider.openai.apiKey` under service `ai.penguin.desktop`. The native
 module `@napi-rs/keyring@2.1.3` loads lazily on the first key operation. On Linux the adapter
@@ -139,9 +142,15 @@ When a session is linked to a workspace, the run bridge adds the read-only tools
 `toolCalls` message and each `tool` result are stored with `tool_calls_json`, `tool_call_id`
 and `tool_name` (migration 4), and `toHistory` rebuilds them on the next run. Every file path
 goes through the S5.1 path guard in `apps/server/src/workspaces/path-guard.ts`. Sensitive
-paths are blocked with `file.sensitive_blocked`, binary files with `file.binary`, files above
-256 KiB with `file.too_large`, and tool output is capped at 64 KiB. S5.2 adds no write tool, no
-`cmd_run`, no file HTTP route and no approval flow. See [ADR 0019](decisions/0019-workspace-read-tools.md).
+paths are handled as follows: binary files fail with `file.binary`, files above 256 KiB with
+`file.too_large`, and tool output is capped at 64 KiB. Any `.git` segment, `*.pem`, `*.key`,
+`id_rsa*` and `.npmrc` are always blocked with `file.sensitive_blocked`. `.env`, `.env.*`,
+`credentials*`, `secrets*` and `wp-config.php` ask for one explicit approval per `fs_read` when
+the server has an approval broker; the request expires after 120 seconds, run cancel and
+disconnect cancel it, and a second decision returns 409. The approval event payload stays at
+four fields and details come from the approval route. S5.3a adds no write tool, no `cmd_run`,
+no file HTTP route and no migration. See [ADR 0019](decisions/0019-workspace-read-tools.md) and
+[ADR 0020](decisions/0020-approval-gate-and-sensitive-reads.md).
 
 ## Local database
 

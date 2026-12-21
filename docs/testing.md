@@ -15,8 +15,14 @@ pnpm vitest run -t "switches the language"
 What the tests cover:
 
 - core: session creation and JSON round-trip, the event type guard over every event type, the in-memory
-  tool registry (register, list, look up, duplicate rejection), approval event contracts and
-  workspace data contracts.
+  tool registry (register, list, look up, duplicate rejection), approval gate contracts and
+  event payloads, and workspace data contracts.
+- approval gate (`tests/unit/approval-broker.test.ts`, `tests/unit/agent-approvals.test.ts`):
+  broker states `pending`, `approved`, `denied`, `expired` (120 s) and `cancelled`; one atomic
+  decision per request; 409 on reuse; session/run/call/tool binding; request fingerprint hidden
+  from the view; run cancel and signal abort; the loop emits the exact four-field
+  `approval.requested` and three-field `approval.resolved`, maps non-approved statuses to
+  `denied`, hides details from events and aborts the run on signal abort.
 - agent loop: every state transition. A text answer, a tool call and a second turn, an unknown
   tool, a throwing tool, abort before the first turn, abort during the provider call, abort after
   a tool turn, a provider error, the turn limit, empty input, and the event contract.
@@ -27,14 +33,26 @@ What the tests cover:
   with real temporary folders. Checks strict input schemas, sorted listings, hidden sensitive
   entries and links, the 256 KiB read limit, 64 KiB output cap, list and search caps, UTF-8
   text, binary detection, every sensitive path pattern, traversal, absolute, UNC, NUL and
-  symlink rejection, an injected `path.unstable` guard result, cancellation, and that only the
-  three read tools exist.
+  symlink rejection, an injected `path.unstable` guard result, cancellation, explicit approval
+  for approvable sensitive reads, direct block without a coordinator, and that only the three
+  read tools exist.
 - workspace tool runs (`tests/integration/workspace-read-runs.test.ts`): a real SSE run with a
   fake provider where the agent calls `fs_list`, `fs_read` and `fs_search`; tool call events,
   stored tool transcript, history restored after a server restart, an unbound session with no
   tools and the S4 event shape, old session rows as plain history, and a real run where
-  traversal, sensitive, binary, large, absolute and linked reads are all blocked without
-  leaking file content in the stream, the provider request or SQLite.
+  traversal, denied sensitive, binary, large, absolute and linked reads are all blocked without
+  leaking file content in the stream, the provider request or SQLite. It also checks an
+  approved sensitive read, expiry after the lifetime, and that keys, `.npmrc` and `.git` never
+  ask for approval and never leak content.
+- approval routes (`tests/integration/approval-routes.test.ts`): the local token, CORS
+  allow-list, no PATCH route, 404 codes, wrong-session isolation, one decision then 409,
+  expiry, cancel with `run.aborted`, hard-blocked keys and `.git`, no content in SSE, the
+  approval details, the transcript or the provider request, the unbound S4 shape and the
+  absence of write and command tools and `/files`, `/commands`, `/changes` routes.
+- chat approval card (`tests/unit/chat-approval-card.test.tsx`): `applyApprovalEvent` folds
+  requested and resolved events; the card shows the tool, action, path with `dir="auto"`,
+  reason, summary and countdown; approve and deny disable while sending and after a decision,
+  expiry or streamed denial; 409 refreshes the details; a details failure shows a safe error.
 - chat tool activity (`tests/unit/chat-tool-activity.test.tsx`): the chat screen shows
   `tool.call.started` and `tool.call.completed` events with Arabic RTL and English LTR labels,
   output direction `auto`, and success and failure states.
@@ -68,7 +86,8 @@ What the tests cover:
   settings, provider list and key routes make zero provider calls, and a scan of the data folder
   finds no dummy key.
 - host client: typed requests, bearer token header, SSE parsing of engine and error events,
-  cancel, error mapping, no retry on failure, and no browser storage writes.
+  cancel, approval details and decision calls, validation of an invalid approval response,
+  error mapping, no retry on failure, and no browser storage writes.
 - i18n: Arabic and English keys match, Arabic is the default RTL direction, English is LTR,
   `document.documentElement.lang` and `dir` update, and the choice persists in `penguin.lang`.
 - tokens: black and white light/dark values, contrast and CSS custom property parity; the old
@@ -87,10 +106,10 @@ What the tests cover:
 - CI workflow: parsed as YAML and checked for the jobs, required commands and the Windows
   installer artifact.
 
-S5.2 has **203 passing tests, 2 skipped and 0 failed in 25 test files** (24 passed files, 1
-skipped file). S5.1 had 173 passing and 2 skipped in 22 files; S4 had 140 passing and 1 skipped in
-20 files; S3 had 107 passing and 1 skipped in 15 files; S2 had 53 tests in 8 files; S1 had 23
-tests in 5 files. The two skipped tests are Windows-only and skipped on Linux: the real NTFS
+S5.3a has **237 passing tests, 2 skipped and 0 failed in 29 test files** (28 passed files, 1
+skipped file). S5.2 had 203 passing and 2 skipped in 25 files; S5.1 had 173 passing and 2 skipped
+in 22 files; S4 had 140 passing and 1 skipped in 20 files; S3 had 107 passing and 1 skipped in
+15 files; S2 had 53 tests in 8 files; S1 had 23 tests in 5 files. The two skipped tests are Windows-only and skipped on Linux: the real NTFS
 junction test in `tests/unit/path-guard.test.ts` and
 `tests/integration/os-keychain.windows.test.ts`. Both pass in the Windows CI jobs, and a skipped
 test is not counted as a pass.
@@ -107,7 +126,7 @@ temporary data folder and a dummy `PENGUIN_ENGINE_TOKEN`. `GET /health` without 
 401, with the token returned 200, and `POST /sessions` with the token returned 201. The log
 contained no token.
 
-The S5.2 container result matches S4: `pnpm test:e2e` cannot start Chromium because
+The S5.3a container result matches S4 and S5.2: `pnpm test:e2e` cannot start Chromium because
 `libglib-2.0.so.0` is missing. The `e2e` CI job runs the Playwright test on Ubuntu. The new
 workspace tool tests use temporary folders and a fake provider only; no network call, real key
 or paid service is involved.
@@ -148,11 +167,11 @@ On Windows, `pnpm exec playwright install chromium` is enough. WebView2 is not u
 The browser cannot start in these containers because there are no GUI shared libraries and no
 root access. The S1 results were:
 
-| Command | Exit code | Result |
-| --- | --- | --- |
-| `pnpm exec playwright install chromium` | 0 | Chromium downloaded |
-| `pnpm exec playwright install --with-deps chromium` | 1 | `sudo: The "no new privileges" flag is set...` |
-| `pnpm test:e2e` | 1 | Chromium launch failed |
+| Command                                             | Exit code | Result                                         |
+| --------------------------------------------------- | --------- | ---------------------------------------------- |
+| `pnpm exec playwright install chromium`             | 0         | Chromium downloaded                            |
+| `pnpm exec playwright install --with-deps chromium` | 1         | `sudo: The "no new privileges" flag is set...` |
+| `pnpm test:e2e`                                     | 1         | Chromium launch failed                         |
 
 `ldd` on the Chromium headless shell reports 20 missing libraries:
 
