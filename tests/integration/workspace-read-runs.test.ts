@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import type { SecretStore } from '@penguin/core';
 import type { ProviderTransport, ProviderTransportRequest } from '@penguin/providers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  createApprovalBroker,
+  type ApprovalBroker,
+} from '../../apps/server/src/approvals/approval-broker';
 import { buildServer } from '../../apps/server/src/app';
 import { ENGINE_HOST } from '../../apps/server/src/auth';
 import { createSqliteStore, type SqliteStore } from '../../apps/server/src/storage/session-store';
@@ -115,6 +119,7 @@ let baseUrl: string;
 function createApp(
   script: readonly ScriptedResponse[],
   requests: ProviderRequestBody[],
+  approvalBroker?: ApprovalBroker,
 ): ReturnType<typeof buildServer> {
   const queue = [...script];
   const transport: ProviderTransport = async (request: ProviderTransportRequest) => {
@@ -130,6 +135,7 @@ function createApp(
     secretStore,
     authToken: TOKEN,
     providerTransport: transport,
+    ...(approvalBroker ? { approvalBroker } : {}),
   });
 }
 
@@ -185,6 +191,50 @@ async function postRun(
     body,
     events: response.status === 200 ? parseSse(body) : [],
   };
+}
+
+async function postRunWithApproval(
+  sessionId: string,
+  text: string,
+  onApproval: (approvalId: string, payload: Record<string, unknown>) => Promise<void> | void,
+): Promise<{ status: number; body: string; events: SseEvent[] }> {
+  const response = await fetch(`${baseUrl}/sessions/${sessionId}/runs`, {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ text }),
+  });
+  if (response.status !== 200 || !response.body) {
+    const body = await response.text();
+    return { status: response.status, body, events: [] };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const events: SseEvent[] = [];
+  let body = '';
+  let buffer = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    const chunk = decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    body += chunk;
+    buffer += chunk;
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary !== -1) {
+      const block = `${buffer.slice(0, boundary)}\n\n`;
+      buffer = buffer.slice(boundary + 2);
+      for (const event of parseSse(block)) {
+        events.push(event);
+        if (event.event === 'approval.requested') {
+          const payload = event.data['payload'] as Record<string, unknown>;
+          await onApproval(String(payload['approvalId']), payload);
+        }
+      }
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+  return { status: response.status, body, events };
 }
 
 beforeEach(() => {
@@ -345,7 +395,9 @@ describe('workspace read tools in the agent run', () => {
     await bindWorkspace(SESSION_ID);
     const firstRun = await postRun(SESSION_ID, 'First question');
     expect(firstRun.status).toBe(200);
-    expect(firstRun.events.filter((entry) => entry.event === 'tool.call.completed')).toHaveLength(1);
+    expect(firstRun.events.filter((entry) => entry.event === 'tool.call.completed')).toHaveLength(
+      1,
+    );
     expect(store.listMessages(SESSION_ID).map((message) => message.role)).toEqual([
       'user',
       'assistant',
@@ -447,7 +499,7 @@ describe('workspace read tools in the agent run', () => {
     ]);
   });
 
-  it('blocks traversal, sensitive, binary, large and linked files during a real run without leaking content', async () => {
+  it('blocks traversal, denied sensitive, binary, large and linked files during a real run without leaking content', async () => {
     writeFileSync(join(projectDir, '.env'), 'ENV-SECRET-DO-NOT-LEAK');
     writeFileSync(join(projectDir, 'binary.bin'), Buffer.from([0x41, 0x00, 0x42]));
     writeFileSync(join(projectDir, 'big.txt'), 'b'.repeat(300 * 1024));
@@ -473,7 +525,15 @@ describe('workspace read tools in the agent run', () => {
     const requests: ProviderRequestBody[] = [];
     await start(createApp([toolCallsResponse(calls), textResponse('Nothing leaked')], requests));
     await bindWorkspace(SESSION_ID);
-    const run = await postRun(SESSION_ID, 'Try to read secrets');
+    const run = await postRunWithApproval(SESSION_ID, 'Try to read secrets', async (approvalId) => {
+      const decision = await app!.inject({
+        method: 'POST',
+        url: `/sessions/${SESSION_ID}/approvals/${approvalId}/decision`,
+        headers: auth,
+        payload: { decision: 'denied' },
+      });
+      expect(decision.statusCode).toBe(200);
+    });
     expect(run.status).toBe(200);
 
     const completed = run.events
@@ -483,7 +543,7 @@ describe('workspace read tools in the agent run', () => {
     expect(completed.every((payload) => payload.ok === false)).toBe(true);
     const expectedCodes = [
       'path.traversal',
-      'file.sensitive_blocked',
+      'approval.denied',
       'file.binary',
       'file.too_large',
       'path.absolute',
@@ -502,5 +562,160 @@ describe('workspace read tools in the agent run', () => {
     const storedPayload = JSON.stringify(store.listMessages(SESSION_ID));
     expect(storedPayload).not.toContain('ENV-SECRET-DO-NOT-LEAK');
     expect(storedPayload).not.toContain('OUTSIDE-SECRET-DO-NOT-LEAK');
+  });
+
+  it('reads an approvable sensitive file only after explicit approval and never shows content in approval events', async () => {
+    const content = 'ENV-APPROVED-CONTENT-DO-NOT-SHOW-IN-APPROVAL';
+    writeFileSync(join(projectDir, '.env'), content);
+    const requests: ProviderRequestBody[] = [];
+    await start(
+      createApp(
+        [
+          toolCallsResponse([{ id: 'call_1', name: 'fs_read', input: { path: '.env' } }]),
+          textResponse('Approved done'),
+        ],
+        requests,
+      ),
+    );
+    await bindWorkspace(SESSION_ID);
+
+    let detailPayload = '';
+    const run = await postRunWithApproval(SESSION_ID, 'Read .env', async (approvalId, payload) => {
+      expect(Object.keys(payload).sort()).toEqual(['approvalId', 'kind', 'runId', 'summary']);
+      expect(String(payload['summary'])).toContain('.env');
+      expect(JSON.stringify(payload)).not.toContain(content);
+      const detail = await app!.inject({
+        method: 'GET',
+        url: `/sessions/${SESSION_ID}/approvals/${approvalId}`,
+        headers: auth,
+      });
+      expect(detail.statusCode).toBe(200);
+      detailPayload = detail.body;
+      expect(detailPayload).toContain('fs_read');
+      expect(detailPayload).toContain('.env');
+      expect(detailPayload).not.toContain(content);
+      const decision = await app!.inject({
+        method: 'POST',
+        url: `/sessions/${SESSION_ID}/approvals/${approvalId}/decision`,
+        headers: auth,
+        payload: { decision: 'approved' },
+      });
+      expect(decision.statusCode).toBe(200);
+      expect(decision.json()).toMatchObject({
+        approval: { status: 'approved', decision: 'approved' },
+      });
+    });
+
+    expect(run.status).toBe(200);
+    expect(detailPayload).not.toContain(content);
+    for (const event of run.events) {
+      if (event.event === 'approval.requested' || event.event === 'approval.resolved') {
+        expect(JSON.stringify(event)).not.toContain(content);
+      }
+    }
+    const resolved = run.events.find((entry) => entry.event === 'approval.resolved');
+    expect(resolved?.data['payload']).toMatchObject({ decision: 'approved' });
+    const completed = run.events
+      .filter((entry) => entry.event === 'tool.call.completed')
+      .map((entry) => entry.data['payload'] as { ok: boolean; output: string });
+    expect(completed[0]?.ok).toBe(true);
+    expect(completed[0]?.output).toBe(content);
+    expect(JSON.stringify(requests)).toContain(content);
+  });
+
+  it('expires a pending sensitive read after the approval lifetime and blocks it', async () => {
+    writeFileSync(join(projectDir, '.env'), 'ENV-EXPIRED-SECRET-DO-NOT-LEAK');
+    const requests: ProviderRequestBody[] = [];
+    const broker = createApprovalBroker({ expiryMs: 20 });
+    await start(
+      createApp(
+        [
+          toolCallsResponse([{ id: 'call_1', name: 'fs_read', input: { path: '.env' } }]),
+          textResponse('Expired done'),
+        ],
+        requests,
+        broker,
+      ),
+    );
+    await bindWorkspace(SESSION_ID);
+
+    const run = await postRun(SESSION_ID, 'Read .env');
+    expect(run.status).toBe(200);
+    const requested = run.events.find((entry) => entry.event === 'approval.requested');
+    const approvalId = String(
+      ((requested?.data['payload'] ?? {}) as Record<string, unknown>)['approvalId'],
+    );
+    const resolved = run.events.find((entry) => entry.event === 'approval.resolved');
+    expect(resolved?.data['payload']).toMatchObject({ approvalId, decision: 'denied' });
+    const completed = run.events
+      .filter((entry) => entry.event === 'tool.call.completed')
+      .map((entry) => entry.data['payload'] as { ok: boolean; output: string });
+    expect(completed[0]?.ok).toBe(false);
+    expect(completed[0]?.output).toContain('approval.expired');
+    expect(run.body).not.toContain('ENV-EXPIRED-SECRET-DO-NOT-LEAK');
+    expect(JSON.stringify(store.listMessages(SESSION_ID))).not.toContain(
+      'ENV-EXPIRED-SECRET-DO-NOT-LEAK',
+    );
+    expect(JSON.stringify(requests)).not.toContain('ENV-EXPIRED-SECRET-DO-NOT-LEAK');
+    const detail = await app!.inject({
+      method: 'GET',
+      url: `/sessions/${SESSION_ID}/approvals/${approvalId}`,
+      headers: auth,
+    });
+    expect(detail.json()).toMatchObject({ approval: { status: 'expired' } });
+  });
+
+  it('never asks for approval for keys, .npmrc or any .git path during a run', async () => {
+    mkdirSync(join(projectDir, '.git'), { recursive: true });
+    const files: Record<string, string> = {
+      'server.pem': 'PEM-RUN-SECRET',
+      'server.key': 'KEY-RUN-SECRET',
+      id_rsa: 'ID-RSA-RUN-SECRET',
+      '.npmrc': 'NPMRC-RUN-SECRET',
+      '.git/config': 'GIT-CONFIG-RUN-SECRET',
+      '.git/HEAD': 'GIT-HEAD-RUN-SECRET',
+    };
+    for (const [path, text] of Object.entries(files)) {
+      writeFileSync(join(projectDir, path), text);
+    }
+    const paths = Object.keys(files);
+    const requests: ProviderRequestBody[] = [];
+    await start(
+      createApp(
+        [
+          toolCallsResponse(
+            paths.map((path, index) => ({
+              id: `call_${index + 1}`,
+              name: 'fs_read',
+              input: { path },
+            })),
+          ),
+          textResponse('Hard blocked'),
+        ],
+        requests,
+      ),
+    );
+    await bindWorkspace(SESSION_ID);
+
+    let approvalRequests = 0;
+    const run = await postRunWithApproval(SESSION_ID, 'Try hard blocked', async () => {
+      approvalRequests += 1;
+    });
+    expect(run.status).toBe(200);
+    expect(approvalRequests).toBe(0);
+    expect(run.events.filter((entry) => entry.event === 'approval.requested')).toHaveLength(0);
+    const completed = run.events
+      .filter((entry) => entry.event === 'tool.call.completed')
+      .map((entry) => entry.data['payload'] as { ok: boolean; output: string });
+    expect(completed).toHaveLength(paths.length);
+    for (const payload of completed) {
+      expect(payload.ok).toBe(false);
+      expect(payload.output).toContain('file.sensitive_blocked');
+    }
+    const secrets = Object.values(files);
+    const everywhere = `${run.body}\n${JSON.stringify(store.listMessages(SESSION_ID))}\n${JSON.stringify(requests)}`;
+    for (const secret of secrets) {
+      expect(everywhere).not.toContain(secret);
+    }
   });
 });
