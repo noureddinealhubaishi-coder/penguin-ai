@@ -15,21 +15,21 @@ version.
 
 ## Commands
 
-| Command                             | What it does                                                   |
-| ----------------------------------- | -------------------------------------------------------------- |
-| `pnpm dev`                          | Runs all package `dev` scripts through Turborepo               |
-| `pnpm dev:web`                      | Browser shell on port 5173                                     |
-| `pnpm dev:server`                   | Engine host on port 8787                                       |
-| `pnpm dev:desktop`                  | Tauri window (uses port 5174 for the frontend)                 |
-| `pnpm check:tauri-config`           | Validate the Tauri config against the vendored JSON schema     |
-| `pnpm typecheck`                    | `tsc --noEmit` in every package, then the tests config         |
-| `pnpm lint`                         | ESLint flat config over the repository                         |
-| `pnpm test`                         | Vitest unit and integration tests                              |
-| `pnpm test:e2e`                     | Playwright browser test; install browsers first                |
-| `pnpm build`                        | Vite builds for web and desktop frontend, `tsc` for the server |
-| `pnpm desktop:build`                | Tauri bundle; requires Rust and system GUI libraries           |
-| `pnpm format` / `pnpm format:check` | Prettier                                                       |
-| `pnpm icons`                        | Regenerates desktop icons from `scripts/make-icons.mjs`        |
+| Command | What it does |
+| --- | --- |
+| `pnpm dev` | Runs all package `dev` scripts through Turborepo |
+| `pnpm dev:web` | Browser shell on port 5173 |
+| `pnpm dev:server` | Engine host on port 8787 |
+| `pnpm dev:desktop` | Tauri window (uses port 5174 for the frontend) |
+| `pnpm check:tauri-config` | Validate the Tauri config against the vendored JSON schema |
+| `pnpm typecheck` | `tsc --noEmit` in every package, then the tests config |
+| `pnpm lint` | ESLint flat config over the repository |
+| `pnpm test` | Vitest unit and integration tests |
+| `pnpm test:e2e` | Playwright browser test; install browsers first |
+| `pnpm build` | Vite builds for web and desktop frontend, `tsc` for the server |
+| `pnpm desktop:build` | Tauri bundle; requires Rust and system GUI libraries |
+| `pnpm format` / `pnpm format:check` | Prettier |
+| `pnpm icons` | Regenerates desktop icons from `scripts/make-icons.mjs` |
 
 ## Run one test
 
@@ -132,7 +132,16 @@ The run bridge streams each core engine event over SSE (`event: <type>`, `data: 
 A bridge failure uses `event: error` with a safe code and message. There is one active run per
 session (a second request gets 409), no automatic retry and no word-by-word streaming. Closing
 the browser request or calling cancel aborts the run. User and assistant text messages are saved
-in SQLite; failed or aborted runs keep only the user message.
+in SQLite; failed or aborted runs keep the messages saved before they stopped.
+
+When a session is linked to a workspace, the run bridge adds the read-only tools `fs_list`,
+`fs_read` and `fs_search` to the agent loop. Unlinked sessions get no tools. The assistant
+`toolCalls` message and each `tool` result are stored with `tool_calls_json`, `tool_call_id`
+and `tool_name` (migration 4), and `toHistory` rebuilds them on the next run. Every file path
+goes through the S5.1 path guard in `apps/server/src/workspaces/path-guard.ts`. Sensitive
+paths are blocked with `file.sensitive_blocked`, binary files with `file.binary`, files above
+256 KiB with `file.too_large`, and tool output is capped at 64 KiB. S5.2 adds no write tool, no
+`cmd_run`, no file HTTP route and no approval flow. See [ADR 0019](decisions/0019-workspace-read-tools.md).
 
 ## Local database
 
