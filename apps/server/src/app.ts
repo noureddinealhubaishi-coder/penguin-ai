@@ -7,7 +7,11 @@ import { registerProviderRoutes } from './routes-providers.js';
 import { registerRunRoutes } from './routes-runs.js';
 import { registerRoutes } from './routes.js';
 import { registerWorkspaceRoutes } from './routes-workspaces.js';
-import { createWorkspaceService, isWorkspaceStore } from './workspaces/workspace-service.js';
+import {
+  createWorkspaceService,
+  isWorkspaceStore,
+  type WorkspaceService,
+} from './workspaces/workspace-service.js';
 
 const ENGINE_SERVICE_NAME = 'penguin-engine';
 const ENGINE_PHASE = 'S1';
@@ -50,8 +54,10 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
 
   if (options.store) {
     registerRoutes(app, options.store);
+    let workspaceService: WorkspaceService | undefined;
     if (isWorkspaceStore(options.store)) {
-      registerWorkspaceRoutes(app, createWorkspaceService({ store: options.store }));
+      workspaceService = createWorkspaceService({ store: options.store });
+      registerWorkspaceRoutes(app, workspaceService);
     }
     const providerService =
       options.providerService ??
@@ -63,6 +69,7 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
       registerRunRoutes(app, {
         store: options.store,
         providerService,
+        ...(workspaceService ? { workspaceService } : {}),
         ...(options.providerTransport ? { providerTransport: options.providerTransport } : {}),
       });
     }

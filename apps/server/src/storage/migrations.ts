@@ -69,6 +69,15 @@ export const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX workspaces_created_at_idx ON workspaces (created_at)`,
     ],
   },
+  {
+    id: 4,
+    name: 'message-tool-calls',
+    statements: [
+      `ALTER TABLE messages ADD COLUMN tool_calls_json TEXT`,
+      `ALTER TABLE messages ADD COLUMN tool_call_id TEXT`,
+      `ALTER TABLE messages ADD COLUMN tool_name TEXT`,
+    ],
+  },
 ];
 
 function validateMigrations(migrations: readonly Migration[]): void {

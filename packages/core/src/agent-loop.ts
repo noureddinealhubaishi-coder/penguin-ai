@@ -1,4 +1,4 @@
-import type { Provider, ProviderMessage, ProviderResponse } from './provider.js';
+import type { Provider, ProviderMessage, ProviderResponse, ProviderToolCall } from './provider.js';
 import type { Tool, ToolContext, ToolResult } from './tools.js';
 import type {
   EngineEvent,
@@ -38,6 +38,17 @@ export type AgentRunResult =
       readonly error: AgentError;
     };
 
+export interface AgentTranscriptMessage {
+  readonly id: string;
+  readonly sessionId: SessionId;
+  readonly role: 'assistant' | 'tool';
+  readonly text: string;
+  readonly createdAt: IsoTimestamp;
+  readonly toolCalls?: readonly ProviderToolCall[];
+  readonly toolCallId?: string;
+  readonly toolName?: string;
+}
+
 export interface AgentRunInput {
   readonly sessionId: SessionId;
   readonly text: string;
@@ -52,6 +63,13 @@ export interface AgentLoopOptions {
   /** Maximum provider calls in one run. Defaults to 8. */
   readonly maxTurns?: number;
   readonly onEvent?: (event: EngineEvent) => void;
+  /**
+   * Receives the intermediate messages of a run that must be stored: the assistant message that
+   * carries tool calls and every tool result message. The final assistant answer reaches the
+   * caller through `AgentRunResult.message` and the `message.received` event, so it is not sent
+   * here.
+   */
+  readonly onTranscript?: (message: AgentTranscriptMessage) => void;
   readonly now?: () => Date;
   readonly createId?: () => string;
 }
@@ -109,6 +127,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const now = options.now ?? (() => new Date());
   const createId = options.createId ?? randomSuffix;
   const onEvent = options.onEvent ?? (() => undefined);
+  const onTranscript = options.onTranscript ?? (() => undefined);
   const toolDefinitions = tools.map(toDefinition);
 
   function emit(sessionId: SessionId, type: EngineEventType, payload: unknown): void {
@@ -206,6 +225,14 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         content: response.text,
         toolCalls,
       });
+      onTranscript({
+        id: `msg_${createId()}`,
+        sessionId,
+        role: 'assistant',
+        text: response.text,
+        createdAt: now().toISOString(),
+        toolCalls,
+      });
 
       for (const call of toolCalls) {
         emit(sessionId, 'tool.call.started', {
@@ -242,6 +269,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         messages.push({
           role: 'tool',
           content: result.content,
+          toolCallId: call.id,
+          toolName: call.name,
+        });
+        onTranscript({
+          id: `msg_${createId()}`,
+          sessionId,
+          role: 'tool',
+          text: result.content,
+          createdAt: now().toISOString(),
           toolCallId: call.id,
           toolName: call.name,
         });
