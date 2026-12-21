@@ -10,7 +10,7 @@ export const LANGUAGE_STORAGE_KEY = 'penguin.lang';
 
 const english = {
   productTagline: 'Local-first AI workspace',
-  phaseLabel: 'S5.1 · Workspace',
+  phaseLabel: 'S5.2 · Read tools',
   navChat: 'Chat',
   navWorkspace: 'Workspace',
   navSettings: 'Provider settings',
@@ -41,6 +41,11 @@ const english = {
   you: 'You',
   assistant: 'Assistant',
   tool: 'Tool',
+  toolActivityTitle: 'Tool activity',
+  toolCallRunning: 'Running tool...',
+  toolCallCompleted: 'Tool finished',
+  toolCallFailed: 'Tool failed',
+  toolOutputLabel: 'Tool output',
   connectionTitle: 'Connect to the local engine host',
   connectionDescription: 'Enter the local auth token. It stays in memory only.',
   tokenLabel: 'Local auth token',
@@ -146,7 +151,7 @@ export type TranslationKey = keyof typeof english;
 
 const arabic: Record<TranslationKey, string> = {
   productTagline: 'مساحة عمل ذكاء اصطناعي محلية',
-  phaseLabel: 'S5.1 · مساحة العمل',
+  phaseLabel: 'S5.2 · أدوات القراءة',
   navChat: 'المحادثة',
   navWorkspace: 'مساحة العمل',
   navSettings: 'إعدادات المزوّد',
@@ -177,6 +182,11 @@ const arabic: Record<TranslationKey, string> = {
   you: 'أنت',
   assistant: 'المساعد',
   tool: 'أداة',
+  toolActivityTitle: 'نشاط الأدوات',
+  toolCallRunning: 'جارٍ تشغيل الأداة...',
+  toolCallCompleted: 'اكتملت الأداة',
+  toolCallFailed: 'فشلت الأداة',
+  toolOutputLabel: 'مخرجات الأداة',
   connectionTitle: 'الاتصال بالمضيف المحلي',
   connectionDescription: 'أدخل رمز المصادقة المحلي. يبقى في الذاكرة فقط.',
   tokenLabel: 'رمز المصادقة المحلي',
