@@ -37,6 +37,7 @@ function runTool(name: string, input: unknown, signal?: AbortSignal): Promise<To
     sessionId: 'ses_1',
     runId: 'run_1',
     turnId: 'turn_1',
+    callId: 'call_1',
     ...(signal ? { signal } : {}),
   });
 }
@@ -44,6 +45,26 @@ function runTool(name: string, input: unknown, signal?: AbortSignal): Promise<To
 function jsonResult(result: ToolResult): Record<string, unknown> {
   expect(result.ok).toBe(true);
   return JSON.parse(result.content) as Record<string, unknown>;
+}
+
+function runToolWithApproval(
+  name: string,
+  input: unknown,
+  requestApproval: (
+    request: Record<string, unknown>,
+  ) => Promise<'approved' | 'denied' | 'expired' | 'cancelled'>,
+): Promise<ToolResult> {
+  const tool = tools.find((entry) => entry.name === name);
+  if (!tool) {
+    throw new Error(`Missing tool: ${name}`);
+  }
+  return tool.run(input, {
+    sessionId: 'ses_1',
+    runId: 'run_1',
+    turnId: 'turn_1',
+    callId: 'call_1',
+    requestApproval: (request) => requestApproval(request as unknown as Record<string, unknown>),
+  });
 }
 
 const SENSITIVE_PATHS = [
@@ -59,6 +80,7 @@ const SENSITIVE_PATHS = [
   '.git/config',
   'wordpress/wp-config.php',
   'secrets/token.txt',
+  '.git/HEAD',
 ] as const;
 
 beforeEach(() => {
@@ -94,6 +116,8 @@ describe('workspace read tool set', () => {
     expect(isSensitiveWorkspacePath('.ENV.PRODUCTION')).toBe(true);
     expect(isSensitiveWorkspacePath('nested/.env')).toBe(true);
     expect(isSensitiveWorkspacePath('nested/.git/config')).toBe(true);
+    expect(isSensitiveWorkspacePath('.git/HEAD')).toBe(true);
+    expect(isSensitiveWorkspacePath('.git/objects/ab')).toBe(true);
     expect(isSensitiveWorkspacePath('secrets/file.txt')).toBe(true);
     expect(isSensitiveWorkspacePath('my-secrets/file.txt')).toBe(false);
     expect(isSensitiveWorkspacePath('src/env.ts')).toBe(false);
@@ -141,11 +165,13 @@ describe('fs_list', () => {
 
     const listing = jsonResult(await runTool('fs_list', {}));
     const names = (listing['entries'] as Array<{ name: string }>).map((entry) => entry.name);
-    expect(names).toEqual(['.git', 'safe.txt']);
+    expect(names).toEqual(['safe.txt']);
 
-    const gitListing = jsonResult(await runTool('fs_list', { path: '.git' }));
-    const gitNames = (gitListing['entries'] as Array<{ name: string }>).map((entry) => entry.name);
-    expect(gitNames).toEqual(['HEAD']);
+    for (const path of ['.git', '.git/HEAD', '.git/config']) {
+      const blocked = await runTool('fs_list', { path });
+      expect(blocked.ok, path).toBe(false);
+      expect(blocked.content, path).toContain('file.sensitive_blocked');
+    }
   });
 
   it.skipIf(process.platform === 'win32')('hides symbolic links from the listing', async () => {
@@ -160,7 +186,15 @@ describe('fs_list', () => {
   });
 
   it('rejects invalid input with file.invalid_input', async () => {
-    for (const input of [null, 'src', 42, ['src'], { path: 7 }, { extra: true }, { path: 'a', x: 1 }]) {
+    for (const input of [
+      null,
+      'src',
+      42,
+      ['src'],
+      { path: 7 },
+      { extra: true },
+      { path: 'a', x: 1 },
+    ]) {
       const result = await runTool('fs_list', input);
       expect(result.ok, JSON.stringify(input)).toBe(false);
       expect(result.content).toContain('file.invalid_input');
@@ -239,6 +273,109 @@ describe('fs_read', () => {
       expect(result.content, path).toContain('file.sensitive_blocked');
       expect(result.content, path).not.toContain(`SECRET-VALUE-${index}`);
     }
+  });
+
+  it('asks for explicit approval for approvable sensitive files and reads only after approval', async () => {
+    const approvable = [
+      '.env',
+      '.ENV.PRODUCTION',
+      'nested/.env.local',
+      'credentials.json',
+      'Secrets/token.txt',
+      'wordpress/WP-Config.php',
+    ];
+    for (const [index, path] of approvable.entries()) {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      const content = `APPROVED-VALUE-${index}`;
+      writeFileSync(join(root, path), content);
+      const requests: Array<Record<string, unknown>> = [];
+      const result = await runToolWithApproval('fs_read', { path }, async (request) => {
+        requests.push(request);
+        return 'approved';
+      });
+      expect(result.ok, path).toBe(true);
+      expect(result.content, path).toBe(content);
+      expect(requests, path).toHaveLength(1);
+      expect(requests[0]?.['kind']).toBe('tool');
+      const summary = String(requests[0]?.['summary']);
+      expect(summary).toContain(path);
+      expect(summary).not.toContain(content);
+      expect(JSON.stringify(requests[0])).not.toContain(content);
+      const details = requests[0]?.['details'] as Record<string, unknown>;
+      expect(details['toolName']).toBe('fs_read');
+      expect(details['action']).toBe('read');
+      expect(details['path']).toBe(path);
+      expect(details['reasonCode']).toBe('sensitive_file');
+      expect(JSON.stringify(requests[0])).not.toContain('APPROVED-VALUE');
+    }
+  });
+
+  it('keeps the block for approvable files when approval is denied, expired, cancelled or absent', async () => {
+    writeFileSync(join(root, '.env'), 'ENV-SECRET-DO-NOT-LEAK');
+    for (const status of ['denied', 'expired', 'cancelled'] as const) {
+      const result = await runToolWithApproval('fs_read', { path: '.env' }, async () => status);
+      expect(result.ok, status).toBe(false);
+      expect(result.content, status).toContain(`approval.${status}`);
+      expect(result.content, status).not.toContain('ENV-SECRET-DO-NOT-LEAK');
+    }
+    const withoutCoordinator = await runTool('fs_read', { path: '.env' });
+    expect(withoutCoordinator.ok).toBe(false);
+    expect(withoutCoordinator.content).toContain('file.sensitive_blocked');
+    expect(withoutCoordinator.content).not.toContain('ENV-SECRET-DO-NOT-LEAK');
+  });
+
+  it('never asks for approval for keys, .npmrc or any .git path', async () => {
+    const blocked = [
+      'certs/private.pem',
+      'certs/server.key',
+      'keys/id_rsa',
+      '.npmrc',
+      '.git/config',
+      '.git/HEAD',
+    ];
+    for (const path of blocked) {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), `HARD-BLOCKED-${path}`);
+      let asked = 0;
+      const result = await runToolWithApproval('fs_read', { path }, async () => {
+        asked += 1;
+        return 'approved';
+      });
+      expect(asked, path).toBe(0);
+      expect(result.ok, path).toBe(false);
+      expect(result.content, path).toContain('file.sensitive_blocked');
+      expect(result.content, path).not.toContain('HARD-BLOCKED');
+    }
+  });
+
+  it('does not ask for approval from fs_list or fs_search for approvable sensitive files', async () => {
+    writeFileSync(join(root, '.env'), 'needle in env');
+    writeFileSync(join(root, 'credentials.json'), 'needle in credentials');
+    let asked = 0;
+    const list = await runToolWithApproval('fs_list', {}, async () => {
+      asked += 1;
+      return 'approved';
+    });
+    expect(list.ok).toBe(true);
+    expect(list.content).not.toContain('.env');
+    expect(list.content).not.toContain('credentials.json');
+    const search = await runToolWithApproval(
+      'fs_search',
+      { query: 'needle', path: '.env' },
+      async () => {
+        asked += 1;
+        return 'approved';
+      },
+    );
+    expect(search.ok).toBe(false);
+    expect(search.content).toContain('file.sensitive_blocked');
+    const recursive = await runToolWithApproval('fs_search', { query: 'needle' }, async () => {
+      asked += 1;
+      return 'approved';
+    });
+    expect(recursive.ok).toBe(true);
+    expect(recursive.content).not.toContain('needle in env');
+    expect(asked).toBe(0);
   });
 
   it('rejects binary files by NUL byte, invalid UTF-8 and control characters', async () => {
@@ -341,7 +478,7 @@ describe('fs_read', () => {
     const tool = unstable.find((entry) => entry.name === 'fs_read');
     const result = await tool?.run(
       { path: 'note.txt' },
-      { sessionId: 'ses_1', runId: 'run_1', turnId: 'turn_1' },
+      { sessionId: 'ses_1', runId: 'run_1', turnId: 'turn_1', callId: 'call_1' },
     );
     expect(result?.ok).toBe(false);
     expect(result?.content).toContain('path.unstable');
@@ -368,16 +505,17 @@ describe('fs_search', () => {
     ]);
 
     const single = jsonResult(await runTool('fs_search', { query: 'needle', path: 'README.md' }));
-    expect(single['matches']).toEqual([
-      { path: 'README.md', line: 2, text: 'The NEEDLE is here' },
-    ]);
+    expect(single['matches']).toEqual([{ path: 'README.md', line: 2, text: 'The NEEDLE is here' }]);
   });
 
   it('skips sensitive, binary, oversized files, .git and links', async () => {
     writeFileSync(join(root, 'safe.txt'), 'needle in safe file');
     writeFileSync(join(root, '.env'), 'needle in env');
     writeFileSync(join(root, 'secrets.json'), 'needle in secrets');
-    writeFileSync(join(root, 'binary.bin'), Buffer.concat([Buffer.from('needle'), Buffer.from([0])]));
+    writeFileSync(
+      join(root, 'binary.bin'),
+      Buffer.concat([Buffer.from('needle'), Buffer.from([0])]),
+    );
     writeFileSync(join(root, 'big.txt'), `needle ${'x'.repeat(MAX_READ_BYTES)}`);
     mkdirSync(join(root, '.git'));
     writeFileSync(join(root, '.git', 'config'), 'needle in git config');
@@ -388,9 +526,7 @@ describe('fs_search', () => {
     }
 
     const result = jsonResult(await runTool('fs_search', { query: 'needle' }));
-    expect(result['matches']).toEqual([
-      { path: 'safe.txt', line: 1, text: 'needle in safe file' },
-    ]);
+    expect(result['matches']).toEqual([{ path: 'safe.txt', line: 1, text: 'needle in safe file' }]);
   });
 
   it('caps the number of search results and marks them truncated', async () => {
