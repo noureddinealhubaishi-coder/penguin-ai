@@ -2,11 +2,17 @@ export { AppBar } from './primitives/app-bar.js';
 export { Button } from './primitives/button.js';
 export { Panel } from './primitives/panel.js';
 export { AppShell } from './app-shell.js';
+export { ApprovalCard, type ApprovalCardProps } from './screens/approval-card.js';
+export { applyApprovalEvent, type ApprovalEntry } from './screens/chat-screen.js';
 export {
   createHostClient,
   DEFAULT_ENGINE_BASE_URL,
   HostClientError,
   type HostActiveProviderSettings,
+  type HostApproval,
+  type HostApprovalDecision,
+  type HostApprovalKind,
+  type HostApprovalStatus,
   type HostClient,
   type HostClientOptions,
   type HostFetch,
