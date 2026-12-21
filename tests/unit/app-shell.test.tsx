@@ -69,6 +69,12 @@ function createFakeClient(overrides: Partial<HostClient> = {}): HostClient {
       },
     })),
     unbindSessionWorkspace: vi.fn(async () => ({ unbound: true })),
+    getApproval: vi.fn(async () => {
+      throw new HostClientError('approval.not_found', 'Approval request not found', 404);
+    }),
+    decideApproval: vi.fn(async () => {
+      throw new HostClientError('approval.not_found', 'Approval request not found', 404);
+    }),
     ...overrides,
   };
 }
