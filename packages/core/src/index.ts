@@ -14,6 +14,7 @@ export type {
   AgentRunInput,
   AgentRunMessage,
   AgentRunResult,
+  AgentTranscriptMessage,
 } from './agent-loop.js';
 export type {
   Provider,

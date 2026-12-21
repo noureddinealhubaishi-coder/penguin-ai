@@ -1,3 +1,4 @@
+import type { ProviderToolCall } from './provider.js';
 import type { IsoTimestamp, Session, SessionId } from './types.js';
 
 export type StoredMessageRole = 'user' | 'assistant' | 'tool';
@@ -9,6 +10,15 @@ export interface ChatMessage {
   readonly role: StoredMessageRole;
   readonly text: string;
   readonly createdAt: IsoTimestamp;
+  /**
+   * Tool calls the assistant asked for in this message. Absent on plain messages and on rows
+   * written before S5.2, so old sessions keep their shape.
+   */
+  readonly toolCalls?: readonly ProviderToolCall[];
+  /** The tool call this message answers. Set on role `tool` rows only. */
+  readonly toolCallId?: string;
+  /** The tool name this message answers. Set on role `tool` rows only. */
+  readonly toolName?: string;
 }
 
 /**
