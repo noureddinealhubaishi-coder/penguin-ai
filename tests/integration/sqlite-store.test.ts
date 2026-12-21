@@ -46,6 +46,7 @@ describe('migrations', () => {
     expect(applied[0]).toEqual({ id: 1, name: 'initial-schema' });
     expect(applied[1]).toEqual({ id: 2, name: 'message-order-index' });
     expect(applied[2]).toEqual({ id: 3, name: 'workspaces' });
+    expect(applied[3]).toEqual({ id: 4, name: 'message-tool-calls' });
     expect(listAppliedMigrations(database)).toEqual(applied);
     database.close();
   });
@@ -57,7 +58,7 @@ describe('migrations', () => {
     const second = applyMigrations(database);
 
     expect(second).toEqual([]);
-    expect(listAppliedMigrations(database).map((entry) => entry.id)).toEqual([1, 2, 3]);
+    expect(listAppliedMigrations(database).map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
     database.close();
   });
 
@@ -109,7 +110,7 @@ describe('sqlite store', () => {
     const store = createSqliteStore(databaseFile);
 
     expect(store.file).toBe(databaseFile);
-    expect(store.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2, 3]);
+    expect(store.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
     store.close();
   });
 
@@ -130,7 +131,7 @@ describe('sqlite store', () => {
       { ...message, id: 'msg_2', role: 'assistant', text: 'Hello back' },
     ]);
     expect(second.getSetting('theme')).toBe('dark');
-    expect(second.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2, 3]);
+    expect(second.appliedMigrations().map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
     second.close();
   });
 
@@ -169,6 +170,17 @@ describe('sqlite store', () => {
 
     expect(columns('workspaces')).toEqual(['id', 'name', 'root_path', 'created_at']);
     expect(columns('session_workspaces')).toEqual(['session_id', 'workspace_id', 'bound_at']);
+    expect(columns('messages')).toEqual([
+      'id',
+      'session_id',
+      'role',
+      'text',
+      'created_at',
+      'ordinal',
+      'tool_calls_json',
+      'tool_call_id',
+      'tool_name',
+    ]);
     const indexes = (
       database
         .prepare(
@@ -217,6 +229,94 @@ describe('sqlite store', () => {
     expect(second.deleteWorkspace('ws_1')).toBe(true);
     expect(second.deleteWorkspace('ws_1')).toBe(false);
     expect(second.getSessionWorkspace('ses_1')).toBeUndefined();
+    second.close();
+  });
+
+  it('stores assistant tool calls and tool result messages and keeps old rows plain', () => {
+    const first = createSqliteStore(databaseFile);
+    first.createSession(session);
+    first.appendMessage(message);
+    first.appendMessage({
+      id: 'msg_tool_calls',
+      sessionId: 'ses_1',
+      role: 'assistant',
+      text: '',
+      createdAt: '2026-01-01T00:00:02.000Z',
+      toolCalls: [{ id: 'call_1', name: 'fs_read', input: { path: 'README.md' } }],
+    });
+    first.appendMessage({
+      id: 'msg_tool_result',
+      sessionId: 'ses_1',
+      role: 'tool',
+      text: 'file text',
+      createdAt: '2026-01-01T00:00:03.000Z',
+      toolCallId: 'call_1',
+      toolName: 'fs_read',
+    });
+    first.close();
+
+    const second = createSqliteStore(databaseFile);
+    const stored = second.listMessages('ses_1');
+    expect(stored).toEqual([
+      message,
+      {
+        id: 'msg_tool_calls',
+        sessionId: 'ses_1',
+        role: 'assistant',
+        text: '',
+        createdAt: '2026-01-01T00:00:02.000Z',
+        toolCalls: [{ id: 'call_1', name: 'fs_read', input: { path: 'README.md' } }],
+      },
+      {
+        id: 'msg_tool_result',
+        sessionId: 'ses_1',
+        role: 'tool',
+        text: 'file text',
+        createdAt: '2026-01-01T00:00:03.000Z',
+        toolCallId: 'call_1',
+        toolName: 'fs_read',
+      },
+    ]);
+    expect(Object.keys(stored[0] ?? {})).toEqual([
+      'id',
+      'sessionId',
+      'role',
+      'text',
+      'createdAt',
+    ]);
+    expect(Object.keys(stored[1] ?? {})).not.toContain('toolCallId');
+    expect(Object.keys(stored[1] ?? {})).not.toContain('toolName');
+    expect(Object.keys(stored[2] ?? {})).not.toContain('toolCalls');
+
+    const database = openDatabase(databaseFile);
+    const rows = database
+      .prepare(
+        'SELECT id, tool_calls_json, tool_call_id, tool_name FROM messages ORDER BY ordinal ASC',
+      )
+      .all() as unknown as Array<{
+      id: string;
+      tool_calls_json: string | null;
+      tool_call_id: string | null;
+      tool_name: string | null;
+    }>;
+    expect(rows).toEqual([
+      { id: 'msg_1', tool_calls_json: null, tool_call_id: null, tool_name: null },
+      {
+        id: 'msg_tool_calls',
+        tool_calls_json: JSON.stringify([
+          { id: 'call_1', name: 'fs_read', input: { path: 'README.md' } },
+        ]),
+        tool_call_id: null,
+        tool_name: null,
+      },
+      {
+        id: 'msg_tool_result',
+        tool_calls_json: null,
+        tool_call_id: 'call_1',
+        tool_name: 'fs_read',
+      },
+    ]);
+    database.close();
     second.close();
   });
 
