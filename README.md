@@ -3,34 +3,36 @@
 PENGUIN AI is a local-first AI agent and software development platform. It runs on your
 computer. No paid service is required to build or test it.
 
-This repository is the **workspace read tools stage (S5.2)**. It contains the desktop shell, a
+This repository is the **approval gate stage (S5.3a)**. It contains the desktop shell, a
 browser build of the same UI, a local engine host, engine contracts, the agent loop, the local
 SQLite store for sessions, messages and settings, a provider registry with an OpenAI chat
 completions adapter, an OS keychain store for provider API keys, an authenticated SSE run
-bridge, the conversation, provider settings and workspace screens in Arabic and English, and
-the read-only workspace tools `fs_list`, `fs_read` and `fs_search` for sessions linked to a
-workspace. The Node host is still run manually; it is not embedded in the Tauri installer.
-Write tools, approvals, commands, streaming tokens, Markdown and attachments are deferred to
+bridge, the conversation, provider settings and workspace screens in Arabic and English, the
+read-only workspace tools `fs_list`, `fs_read` and `fs_search` for sessions linked to a
+workspace, and an in-memory approval gate for explicit sensitive-file reads. The Node host is
+still run manually; it is not embedded in the Tauri installer. Write, edit and delete tools,
+text diffs, commands, streaming tokens, Markdown and attachments are deferred to S5.3b or
 later stages.
 
-No S5.2 test calls OpenAI or any paid service. Provider tests use a fake transport and dummy keys.
+No S5.3a test calls OpenAI or any paid service. Provider tests use a fake transport and dummy keys.
 
 ## Status
 
-| Area | State |
-| --- | --- |
-| Desktop shell (Tauri 2 + React 19) | Code present. CSP allows only the local host at `http://127.0.0.1:8787`. Windows installer builds in CI. |
-| Browser shell (Vite) | Builds and serves the same UI. |
-| Local engine host (Fastify) | `GET /health`, session, message, settings, provider key and workspace routes, authenticated run bridge and cancel route. Binds `127.0.0.1` only. |
-| Core contracts | Types, event types, event guard, session model, workspace and tool contracts, tool registry, `Provider`, `Tool`, `SessionStore`, `WorkspaceStore` and `SecretStore` ports. |
-| Agent loop | Implemented in `packages/core`: emits the events, drives provider and tools, keeps assistant `toolCalls` before tool results, reports the stored transcript through `onTranscript`, handles abort and errors. |
-| Provider layer | `packages/providers`: registry, unified `ProviderError` codes, key redaction, OpenAI adapter over an injectable HTTP transport. No default model. |
-| Provider keys | Saved only in the OS keychain (`@napi-rs/keyring@2.1.3`). Linux is pinned to Secret Service; there is no file fallback. |
-| Storage | SQLite file in the application data directory, numbered migrations (S5.2 adds tool call columns to `messages`), restart-safe. Settings hold `provider.id` and `provider.model`. |
-| UI to engine wiring | Typed host client over `http://127.0.0.1:8787` with a local auth token. Chat, workspace and provider settings screens work; no provider call starts without Send. Chat shows tool activity events. |
-| Languages and theme | Arabic RTL default and English LTR, with a switch. Black and white light/dark design tokens. |
-| Tools | Read-only workspace tools `fs_list`, `fs_read` and `fs_search`, offered only to sessions linked to a workspace. No write, delete or command tool. |
-| CI workflow | Runs on every push and pull request: check, Playwright e2e, Windows path guard (real NTFS junctions) and Windows installer with a Credential Manager smoke test. |
+| Area                               | State                                                                                                                                                                                                                                                                  |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Desktop shell (Tauri 2 + React 19) | Code present. CSP allows only the local host at `http://127.0.0.1:8787`. Windows installer builds in CI.                                                                                                                                                               |
+| Browser shell (Vite)               | Builds and serves the same UI.                                                                                                                                                                                                                                         |
+| Local engine host (Fastify)        | `GET /health`, session, message, settings, provider key and workspace routes, authenticated run bridge, cancel route and the two approval routes. Binds `127.0.0.1` only.                                                                                              |
+| Core contracts                     | Types, event types, event guard, session model, workspace and tool contracts, approval gate contracts, tool registry, `Provider`, `Tool`, `SessionStore`, `WorkspaceStore` and `SecretStore` ports.                                                                    |
+| Agent loop                         | Implemented in `packages/core`: emits the events, drives provider and tools, keeps assistant `toolCalls` before tool results, reports the stored transcript through `onTranscript`, pauses tool calls for approval when a resolver is wired, handles abort and errors. |
+| Approvals                          | In-memory broker with `pending`, `approved`, `denied`, `expired` (120 s) and `cancelled` states. One atomic decision per request, 409 on reuse, run cancel and disconnect cancel pending requests. No approval table.                                                  |
+| Provider layer                     | `packages/providers`: registry, unified `ProviderError` codes, key redaction, OpenAI adapter over an injectable HTTP transport. No default model.                                                                                                                      |
+| Provider keys                      | Saved only in the OS keychain (`@napi-rs/keyring@2.1.3`). Linux is pinned to Secret Service; there is no file fallback.                                                                                                                                                |
+| Storage                            | SQLite file in the application data directory, numbered migrations 1 to 4 (S5.2 adds tool call columns to `messages`; S5.3a adds no migration), restart-safe. Settings hold `provider.id` and `provider.model`.                                                        |
+| UI to engine wiring                | Typed host client over `http://127.0.0.1:8787` with a local auth token. Chat, workspace and provider settings screens work; no provider call starts without Send. Chat shows tool activity events and approval cards with approve and deny buttons.                    |
+| Languages and theme                | Arabic RTL default and English LTR, with a switch. Black and white light/dark design tokens.                                                                                                                                                                           |
+| Tools                              | Read-only workspace tools `fs_list`, `fs_read` and `fs_search`, offered only to sessions linked to a workspace. `fs_read` asks for one explicit approval per approvable sensitive file. No write, delete or command tool.                                              |
+| CI workflow                        | Runs on every push and pull request: check, Playwright e2e, Windows path guard (real NTFS junctions) and Windows installer with a Credential Manager smoke test.                                                                                                       |
 
 The repository uses the SHA-256 object format. Standard actions/checkout cannot read it, so each
 job checks out with plain `git init --object-format=sha256` instead.
@@ -117,10 +119,21 @@ clear message and no key or token.
 3. Tool calls and results appear in the conversation tool activity section and are stored in
    SQLite, so the next run and a server restart keep the full history.
 
-All reads use the S5.1 path guard. Paths that leave the workspace, links, binary files, files
-above 256 KiB and sensitive names (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
-`credentials*`, `secrets*`, `.npmrc`, `.git/config`, `wp-config.php`) are rejected. S5.2 has no
-write, edit, delete or command tool. See ADR 0017, 0018 and 0019.
+All reads use the S5.1 path guard. Paths that leave the workspace, links, binary files and files
+above 256 KiB are rejected. Sensitive names are split in two groups:
+
+- **Always blocked without approval:** any path with a `.git` segment (including
+  `.git/config`), `*.pem`, `*.key`, `id_rsa*` and `.npmrc`.
+- **One explicit approval per read:** `.env`, `.env.*`, `credentials*`, `secrets*` and
+  `wp-config.php`. The chat shows an approval card with the tool, action, path, reason and a
+  120 second countdown. Approve lets that one read continue under the same read controls;
+  deny, expiry or cancel keeps it blocked. A host without the approval broker keeps the
+  direct block.
+
+The approval event payload is unchanged (`approval.requested` has only `approvalId`, `runId`,
+`kind` and `summary`); details come from a separate local route and never include file content.
+S5.3a has no write, edit, delete or command tool and adds no migration. See ADR 0017, 0018,
+0019 and 0020.
 
 ## Check and build
 
