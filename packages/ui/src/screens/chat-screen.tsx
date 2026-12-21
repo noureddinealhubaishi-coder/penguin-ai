@@ -10,6 +10,7 @@ import {
 import { translate, type Language, type TranslationKey } from '../i18n.js';
 import { Button } from '../primitives/button.js';
 import { Panel } from '../primitives/panel.js';
+import { ApprovalCard } from './approval-card.js';
 
 export interface ChatScreenProps {
   readonly client?: HostClient;
@@ -33,8 +34,61 @@ interface ToolActivityEntry {
   readonly output?: string;
 }
 
+export interface ApprovalEntry {
+  readonly approvalId: string;
+  readonly runId: string;
+  readonly kind: string;
+  readonly summary: string;
+  readonly decision?: 'approved' | 'denied';
+}
+
 function readEventText(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/** Folds `approval.requested` and `approval.resolved` stream events into approval cards. */
+export function applyApprovalEvent(
+  current: readonly ApprovalEntry[],
+  event: HostRunEvent,
+): readonly ApprovalEntry[] {
+  const approvalId = readEventText(event.payload['approvalId']);
+  if (!approvalId) {
+    return current;
+  }
+  if (event.type === 'approval.requested') {
+    if (current.some((entry) => entry.approvalId === approvalId)) {
+      return current;
+    }
+    return [
+      ...current,
+      {
+        approvalId,
+        runId: readEventText(event.payload['runId']) ?? '',
+        kind: readEventText(event.payload['kind']) ?? 'tool',
+        summary: readEventText(event.payload['summary']) ?? '',
+      },
+    ];
+  }
+  if (event.type === 'approval.resolved') {
+    const rawDecision = event.payload['decision'];
+    const decision = rawDecision === 'approved' ? 'approved' : 'denied';
+    if (current.some((entry) => entry.approvalId === approvalId)) {
+      return current.map((entry) =>
+        entry.approvalId === approvalId ? { ...entry, decision } : entry,
+      );
+    }
+    return [
+      ...current,
+      {
+        approvalId,
+        runId: readEventText(event.payload['runId']) ?? '',
+        kind: 'tool',
+        summary: '',
+        decision,
+      },
+    ];
+  }
+  return current;
 }
 
 function applyToolEvent(
@@ -82,6 +136,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
   const [runError, setRunError] = useState<string | null>(null);
   const [runNotice, setRunNotice] = useState<string | null>(null);
   const [toolActivity, setToolActivity] = useState<readonly ToolActivityEntry[]>([]);
+  const [approvals, setApprovals] = useState<readonly ApprovalEntry[]>([]);
   const runController = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -184,6 +239,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
       setRunError(null);
       setRunNotice(null);
       setToolActivity([]);
+      setApprovals([]);
     } catch (error) {
       setSessionsError(describeHostError(error, language));
     } finally {
@@ -217,6 +273,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
     setRunError(null);
     setRunNotice(null);
     setToolActivity([]);
+    setApprovals([]);
     setInput('');
     let sessionId = selectedId;
     let optimistic = false;
@@ -252,11 +309,11 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
           if (runEvent.type === 'run.aborted') {
             setRunNotice(t('stopped'));
           }
-          if (
-            runEvent.type === 'tool.call.started' ||
-            runEvent.type === 'tool.call.completed'
-          ) {
+          if (runEvent.type === 'tool.call.started' || runEvent.type === 'tool.call.completed') {
             setToolActivity((current) => applyToolEvent(current, runEvent));
+          }
+          if (runEvent.type === 'approval.requested' || runEvent.type === 'approval.resolved') {
+            setApprovals((current) => applyApprovalEvent(current, runEvent));
           }
         },
         onError: (error) => {
@@ -342,6 +399,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
                         setRunError(null);
                         setRunNotice(null);
                         setToolActivity([]);
+                        setApprovals([]);
                       }}
                       aria-current={active ? 'true' : undefined}
                       className={`w-full rounded-md border px-3 py-2 text-start text-sm transition-colors ${
@@ -413,6 +471,30 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
             );
           })}
         </div>
+
+        {approvals.length > 0 && client && selectedId ? (
+          <section
+            aria-label={t('approvalTitle')}
+            className="mt-3 flex flex-col gap-2 rounded-md border border-[var(--pg-border)] bg-[var(--pg-surface)] p-3"
+          >
+            <h3 className="text-xs font-semibold text-[var(--pg-text)]">{t('approvalTitle')}</h3>
+            <div className="flex flex-col gap-2">
+              {approvals.map((entry) => (
+                <ApprovalCard
+                  key={entry.approvalId}
+                  client={client}
+                  sessionId={selectedId}
+                  language={language}
+                  approvalId={entry.approvalId}
+                  runId={entry.runId}
+                  kind={entry.kind}
+                  summary={entry.summary}
+                  {...(entry.decision ? { resolvedDecision: entry.decision } : {})}
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
 
         {toolActivity.length > 0 ? (
           <section
