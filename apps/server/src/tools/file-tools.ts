@@ -16,7 +16,11 @@ import {
   type PathGuardOptions,
   type ResolvedWorkspacePath,
 } from '../workspaces/path-guard.js';
-import { isSensitiveWorkspacePath } from './sensitive.js';
+import {
+  isAlwaysBlockedWorkspacePath,
+  isApprovalSensitiveWorkspacePath,
+  isSensitiveWorkspacePath,
+} from './sensitive.js';
 
 /** Largest file the read and search tools may read, in bytes. */
 export const MAX_READ_BYTES = 256 * 1024;
@@ -110,18 +114,28 @@ type ResolvedTarget =
   | { readonly ok: true; readonly resolved: ResolvedWorkspacePath }
   | { readonly ok: false; readonly result: ToolResult };
 
+function resolveGuarded(
+  root: string,
+  relativePath: string,
+  guardOptions: PathGuardOptions,
+): ResolvedTarget {
+  try {
+    return { ok: true, resolved: resolveWorkspacePath(root, relativePath, guardOptions) };
+  } catch (error) {
+    return { ok: false, result: guardFailure(error) };
+  }
+}
+
 function resolveTarget(
   root: string,
   relativePath: string,
   guardOptions: PathGuardOptions,
 ): ResolvedTarget {
-  let resolved: ResolvedWorkspacePath;
-  try {
-    resolved = resolveWorkspacePath(root, relativePath, guardOptions);
-  } catch (error) {
-    return { ok: false, result: guardFailure(error) };
+  const guarded = resolveGuarded(root, relativePath, guardOptions);
+  if (!guarded.ok) {
+    return guarded;
   }
-  if (isSensitiveWorkspacePath(resolved.relativePath)) {
+  if (isSensitiveWorkspacePath(guarded.resolved.relativePath)) {
     return {
       ok: false,
       result: fail(
@@ -130,12 +144,11 @@ function resolveTarget(
       ),
     };
   }
-  return { ok: true, resolved };
+  return guarded;
 }
 
 type TargetStat =
-  | { readonly ok: true; readonly stat: Stats }
-  | { readonly ok: false; readonly result: ToolResult };
+  { readonly ok: true; readonly stat: Stats } | { readonly ok: false; readonly result: ToolResult };
 
 function statTarget(resolved: ResolvedWorkspacePath): TargetStat {
   try {
@@ -183,7 +196,11 @@ function readTextFile(absolutePath: string): ReadTextResult {
   } catch (error) {
     const code = errorCode(error);
     if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return { ok: false, code: 'file.not_found', message: 'The path does not exist in the workspace' };
+      return {
+        ok: false,
+        code: 'file.not_found',
+        message: 'The path does not exist in the workspace',
+      };
     }
     if (code === 'EISDIR') {
       return { ok: false, code: 'file.not_file', message: 'The path is not a file' };
@@ -391,9 +408,43 @@ async function runRead(
   if (stop) {
     return stop;
   }
-  const target = resolveTarget(root, rawPath, guardOptions);
-  if (!target.ok) {
-    return target.result;
+  const guarded = resolveGuarded(root, rawPath, guardOptions);
+  if (!guarded.ok) {
+    return guarded.result;
+  }
+  const target = guarded;
+  if (isAlwaysBlockedWorkspacePath(target.resolved.relativePath)) {
+    return fail(
+      'file.sensitive_blocked',
+      'This path is blocked because it may contain secrets or credentials',
+    );
+  }
+  if (isApprovalSensitiveWorkspacePath(target.resolved.relativePath)) {
+    if (!context.requestApproval) {
+      return fail(
+        'file.sensitive_blocked',
+        'This path is blocked because it may contain secrets or credentials',
+      );
+    }
+    const relativePath = target.resolved.relativePath;
+    const outcome = await context.requestApproval({
+      kind: 'tool',
+      summary: `Read sensitive workspace file: ${relativePath}`,
+      details: {
+        toolName: 'fs_read',
+        action: 'read',
+        path: relativePath,
+        reason: 'The file may contain secrets or credentials',
+        reasonCode: 'sensitive_file',
+      },
+    });
+    if (outcome !== 'approved') {
+      return fail(`approval.${outcome}`, `The sensitive file read was not approved (${outcome})`);
+    }
+    const stopAfterApproval = cancelled(context);
+    if (stopAfterApproval) {
+      return stopAfterApproval;
+    }
   }
   const targetStat = statTarget(target.resolved);
   if (!targetStat.ok) {
