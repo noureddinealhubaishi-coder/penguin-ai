@@ -231,6 +231,7 @@ describe('createAgentLoop: tool calls', () => {
           sessionId: SESSION_ID,
           runId: result.runId,
           turnId: payloadOf(logger.events, 2)['turnId'],
+          callId: 'call_1',
         },
       },
     ]);
