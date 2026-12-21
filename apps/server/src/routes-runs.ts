@@ -1,6 +1,7 @@
 import {
   createAgentLoop,
   type AgentRunMessage,
+  type ApprovalResolver,
   type EngineEvent,
   type Provider,
   type ProviderMessage,
@@ -13,6 +14,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { ProviderService } from './providers/provider-service.js';
 import { SecretStoreError } from './secrets/os-keychain.js';
 import { corsHeaders, isAllowedOrigin } from './auth.js';
+import type { ApprovalBroker } from './approvals/approval-broker.js';
 import { createWorkspaceReadTools } from './tools/index.js';
 import type { WorkspaceService } from './workspaces/workspace-service.js';
 
@@ -23,6 +25,8 @@ export interface RunRoutesOptions {
   readonly workspaceService?: WorkspaceService;
   /** Injectable HTTP layer for provider tests. Production uses the adapter default. */
   readonly providerTransport?: ProviderTransport;
+  /** In-memory approval broker. Without it no tool gets an approval coordinator. */
+  readonly approvalBroker?: ApprovalBroker;
 }
 
 interface ErrorBody {
@@ -96,7 +100,33 @@ function safeError(error: unknown): ErrorBody {
 export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOptions): void {
   const store = options.store;
   const providerService = options.providerService;
+  const approvalBroker = options.approvalBroker;
   const activeRuns = new Map<SessionId, AbortController>();
+  const resolveApproval: ApprovalResolver | undefined = approvalBroker
+    ? (request, approvalContext) => {
+        const details = request.details ?? {};
+        const detail = (key: string): string | undefined => {
+          const value = details[key];
+          return typeof value === 'string' && value.length > 0 ? value : undefined;
+        };
+        const path = detail('path');
+        return approvalBroker.open(
+          {
+            sessionId: approvalContext.sessionId,
+            runId: approvalContext.runId,
+            callId: approvalContext.callId,
+            toolName: detail('toolName') ?? 'tool',
+            kind: request.kind,
+            action: detail('action') ?? 'tool',
+            ...(path !== undefined ? { path } : {}),
+            reason: detail('reason') ?? 'Approval requested',
+            reasonCode: detail('reasonCode') ?? 'tool_action',
+            summary: request.summary,
+          },
+          approvalContext.signal,
+        );
+      }
+    : undefined;
 
   app.post<{ Params: { id: string }; Body: { text?: unknown } | undefined }>(
     '/sessions/:id/runs',
@@ -239,6 +269,7 @@ export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOption
       const loop = createAgentLoop({
         provider,
         tools,
+        ...(resolveApproval ? { resolveApproval } : {}),
         onTranscript: (message) => {
           if (persistenceError || storedMessageIds.has(message.id)) {
             return;
