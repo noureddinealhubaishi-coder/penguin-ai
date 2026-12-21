@@ -7,6 +7,13 @@ import {
   serializeSession,
   type ApprovalDecision,
   type ApprovalKind,
+  type ApprovalRequest,
+  type ApprovalRequestContext,
+  type ApprovalResolver,
+  type ApprovalStatus,
+  type ApprovalTicket,
+  type RequestApproval,
+  type ToolContext,
   type ApprovalRequestedEvent,
   type ApprovalRequestedPayload,
   type ApprovalResolvedEvent,
@@ -202,6 +209,48 @@ describe('approval event contracts', () => {
     expect(isEngineEvent({ ...requested, type: 'approval.pending' })).toBe(false);
     expect(isEngineEvent({ ...resolved, payload: [] })).toBe(false);
     expect(isEngineEvent({ ...resolved, sessionId: '' })).toBe(false);
+  });
+});
+
+describe('approval gate contracts', () => {
+  it('adds callId and an optional requestApproval to ToolContext without an extra event field', async () => {
+    const statuses: readonly ApprovalStatus[] = ['approved', 'denied', 'expired', 'cancelled'];
+    expect(statuses).toEqual(['approved', 'denied', 'expired', 'cancelled']);
+
+    const base: ToolContext = {
+      sessionId: 'ses_1',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      callId: 'call_1',
+    };
+    expect(base.callId).toBe('call_1');
+    expect('requestApproval' in base).toBe(false);
+
+    const request: ApprovalRequest = {
+      kind: 'tool',
+      summary: 'Read sensitive workspace file: .env',
+      details: { toolName: 'fs_read', action: 'read', path: '.env' },
+    };
+    const context: ApprovalRequestContext = {
+      sessionId: 'ses_1',
+      runId: 'run_1',
+      callId: 'call_1',
+    };
+    const ticket: ApprovalTicket = {
+      approvalId: 'apr_1',
+      result: Promise.resolve('approved'),
+    };
+    const resolver: ApprovalResolver = (input, resolverContext) => {
+      expect(input).toBe(request);
+      expect(resolverContext).toBe(context);
+      return ticket;
+    };
+    expect(resolver(request, context).approvalId).toBe('apr_1');
+    expect(await ticket.result).toBe('approved');
+
+    const requestApproval: RequestApproval = async () => 'denied';
+    const withApproval: ToolContext = { ...base, requestApproval };
+    expect(await withApproval.requestApproval?.(request)).toBe('denied');
   });
 });
 
