@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  ProviderToolCall,
   Session,
   SessionId,
   SessionStore,
@@ -30,6 +31,9 @@ interface MessageRow {
   readonly role: string;
   readonly text: string;
   readonly created_at: string;
+  readonly tool_calls_json: string | null;
+  readonly tool_call_id: string | null;
+  readonly tool_name: string | null;
 }
 
 interface SettingRow {
@@ -53,16 +57,55 @@ function toSession(row: SessionRow): Session {
   return Object.freeze({ id: row.id, title: row.title, createdAt: row.created_at });
 }
 
+function parseStoredToolCalls(raw: string | null): readonly ProviderToolCall[] | undefined {
+  if (raw === null) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('Stored message has invalid tool calls JSON');
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('Stored message tool calls must be an array');
+  }
+  const calls: ProviderToolCall[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new Error('Stored message tool call is not an object');
+    }
+    const record = entry as Record<string, unknown>;
+    const id = record['id'];
+    const name = record['name'];
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new Error('Stored message tool call has no id');
+    }
+    if (typeof name !== 'string' || name.length === 0) {
+      throw new Error('Stored message tool call has no name');
+    }
+    if (!('input' in record)) {
+      throw new Error('Stored message tool call has no input');
+    }
+    calls.push(Object.freeze({ id, name, input: record['input'] }));
+  }
+  return Object.freeze(calls);
+}
+
 function toMessage(row: MessageRow): ChatMessage {
   if (row.role !== 'user' && row.role !== 'assistant' && row.role !== 'tool') {
     throw new Error(`Stored message has an unknown role: ${row.role}`);
   }
+  const toolCalls = parseStoredToolCalls(row.tool_calls_json);
   return Object.freeze({
     id: row.id,
     sessionId: row.session_id,
     role: row.role,
     text: row.text,
     createdAt: row.created_at,
+    ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(row.tool_call_id !== null ? { toolCallId: row.tool_call_id } : {}),
+    ...(row.tool_name !== null ? { toolName: row.tool_name } : {}),
   });
 }
 
@@ -106,16 +149,16 @@ export function createSqliteStore(file: string): SqliteStore {
     'INSERT INTO sessions (id, title, created_at) VALUES (?, ?, ?)',
   );
   const selectMessage = database.prepare(
-    'SELECT id, session_id, role, text, created_at FROM messages WHERE id = ? LIMIT 1',
+    'SELECT id, session_id, role, text, created_at, tool_calls_json, tool_call_id, tool_name FROM messages WHERE id = ? LIMIT 1',
   );
   const selectMessages = database.prepare(
-    'SELECT id, session_id, role, text, created_at FROM messages WHERE session_id = ? ORDER BY ordinal ASC',
+    'SELECT id, session_id, role, text, created_at, tool_calls_json, tool_call_id, tool_name FROM messages WHERE session_id = ? ORDER BY ordinal ASC',
   );
   const selectNextOrdinal = database.prepare(
     'SELECT COALESCE(MAX(ordinal), 0) + 1 AS next FROM messages WHERE session_id = ?',
   );
   const insertMessage = database.prepare(
-    'INSERT INTO messages (id, session_id, role, text, created_at, ordinal) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO messages (id, session_id, role, text, created_at, ordinal, tool_calls_json, tool_call_id, tool_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
   );
   const selectSetting = database.prepare('SELECT value FROM settings WHERE key = ? LIMIT 1');
   const upsertSetting = database.prepare(
@@ -171,6 +214,10 @@ export function createSqliteStore(file: string): SqliteStore {
       database.exec('BEGIN');
       try {
         const next = selectNextOrdinal.get(message.sessionId) as unknown as { next: number };
+        const toolCallsJson =
+          message.toolCalls && message.toolCalls.length > 0
+            ? JSON.stringify(message.toolCalls)
+            : null;
         insertMessage.run(
           message.id,
           message.sessionId,
@@ -178,6 +225,9 @@ export function createSqliteStore(file: string): SqliteStore {
           message.text,
           message.createdAt,
           next.next,
+          toolCallsJson,
+          message.toolCallId ?? null,
+          message.toolName ?? null,
         );
         database.exec('COMMIT');
       } catch (error) {

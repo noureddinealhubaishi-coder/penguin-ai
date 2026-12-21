@@ -6,16 +6,21 @@ import {
   type ProviderMessage,
   type SessionId,
   type SessionStore,
+  type Tool,
 } from '@penguin/core';
 import { ProviderError, type ProviderTransport } from '@penguin/providers';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { ProviderService } from './providers/provider-service.js';
 import { SecretStoreError } from './secrets/os-keychain.js';
 import { corsHeaders, isAllowedOrigin } from './auth.js';
+import { createWorkspaceReadTools } from './tools/index.js';
+import type { WorkspaceService } from './workspaces/workspace-service.js';
 
 export interface RunRoutesOptions {
   readonly store: SessionStore;
   readonly providerService: ProviderService;
+  /** When set, a session linked to a workspace gets the read-only workspace tools. */
+  readonly workspaceService?: WorkspaceService;
   /** Injectable HTTP layer for provider tests. Production uses the adapter default. */
   readonly providerTransport?: ProviderTransport;
 }
@@ -48,8 +53,26 @@ function readTrimmed(value: unknown): string | undefined {
 function toHistory(messages: ReturnType<SessionStore['listMessages']>): ProviderMessage[] {
   const history: ProviderMessage[] = [];
   for (const message of messages) {
-    if (message.role === 'user' || message.role === 'assistant') {
-      history.push({ role: message.role, content: message.text });
+    if (message.role === 'user') {
+      history.push({ role: 'user', content: message.text });
+      continue;
+    }
+    if (message.role === 'assistant') {
+      const toolCalls = message.toolCalls;
+      if (toolCalls && toolCalls.length > 0) {
+        history.push({ role: 'assistant', content: message.text, toolCalls });
+      } else {
+        history.push({ role: 'assistant', content: message.text });
+      }
+      continue;
+    }
+    if (message.role === 'tool' && message.toolCallId && message.toolCallId.length > 0) {
+      history.push({
+        role: 'tool',
+        content: message.text,
+        toolCallId: message.toolCallId,
+        ...(message.toolName ? { toolName: message.toolName } : {}),
+      });
     }
   }
   return history;
@@ -190,6 +213,18 @@ export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOption
 
       const history = toHistory(store.listMessages(sessionId));
 
+      let tools: readonly Tool[] = [];
+      if (options.workspaceService) {
+        try {
+          const { workspace } = options.workspaceService.getSessionWorkspace(sessionId);
+          if (workspace) {
+            tools = createWorkspaceReadTools({ root: workspace.rootPath });
+          }
+        } catch {
+          tools = [];
+        }
+      }
+
       let provider: Provider;
       try {
         provider = await providerService.createActiveProvider(
@@ -203,7 +238,28 @@ export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOption
 
       const loop = createAgentLoop({
         provider,
-        tools: [],
+        tools,
+        onTranscript: (message) => {
+          if (persistenceError || storedMessageIds.has(message.id)) {
+            return;
+          }
+          storedMessageIds.add(message.id);
+          try {
+            store.appendMessage({
+              id: message.id,
+              sessionId: message.sessionId,
+              role: message.role,
+              text: message.text,
+              createdAt: message.createdAt,
+              ...(message.toolCalls ? { toolCalls: message.toolCalls } : {}),
+              ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
+              ...(message.toolName ? { toolName: message.toolName } : {}),
+            });
+          } catch {
+            persistenceError = true;
+            controller.abort();
+          }
+        },
         onEvent: (event) => {
           if (event.type === 'message.received') {
             if (event.payload.role === 'user') {
