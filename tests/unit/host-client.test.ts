@@ -270,6 +270,83 @@ describe('host client', () => {
     }
   });
 
+  it('fetches approval details and sends one decision with the token', async () => {
+    const requests: RecordedRequest[] = [];
+    const approval = {
+      approvalId: 'apr_1',
+      sessionId: 'ses_1',
+      runId: 'run_1',
+      callId: 'call_1',
+      kind: 'tool',
+      toolName: 'fs_read',
+      action: 'read',
+      path: '.env',
+      reason: 'The file may contain secrets or credentials',
+      reasonCode: 'sensitive_file',
+      summary: 'Read sensitive workspace file: .env',
+      status: 'pending',
+      createdAt: '2026-12-21T00:00:00.000Z',
+      expiresAt: '2026-12-21T00:02:00.000Z',
+    };
+    const client = createHostClient({
+      token: TOKEN,
+      fetchImpl: async (url, init) => {
+        requests.push({ url, init: init ?? {} });
+        if (url.endsWith('/decision')) {
+          return jsonResponse({
+            approval: {
+              ...approval,
+              status: init?.method === 'POST' ? 'approved' : 'pending',
+              decision: 'approved',
+              resolvedAt: '2026-12-21T00:00:10.000Z',
+            },
+          });
+        }
+        return jsonResponse({ approval });
+      },
+    });
+
+    const details = await client.getApproval('ses_1', 'apr_1');
+    expect(details).toEqual(approval);
+    const decided = await client.decideApproval('ses_1', 'apr_1', 'approved');
+    expect(decided).toMatchObject({ status: 'approved', decision: 'approved' });
+
+    expect(requests.map((request) => `${request.init.method ?? 'GET'} ${request.url}`)).toEqual([
+      `GET ${DEFAULT_ENGINE_BASE_URL}/sessions/ses_1/approvals/apr_1`,
+      `POST ${DEFAULT_ENGINE_BASE_URL}/sessions/ses_1/approvals/apr_1/decision`,
+    ]);
+    expect(JSON.parse(String(requests[1]?.init.body))).toEqual({ decision: 'approved' });
+    for (const request of requests) {
+      expect(requestHeaders(request)['authorization']).toBe(`Bearer ${TOKEN}`);
+    }
+
+    const invalid = createHostClient({
+      token: TOKEN,
+      fetchImpl: async () => jsonResponse({ approval: { approvalId: 'apr_1' } }),
+    });
+    await expect(invalid.getApproval('ses_1', 'apr_1')).rejects.toMatchObject({
+      code: 'host.invalid_response',
+    });
+
+    const alreadyResolved = createHostClient({
+      token: TOKEN,
+      fetchImpl: async () =>
+        jsonResponse(
+          {
+            error: {
+              code: 'approval.already_resolved',
+              message: 'The approval request was already resolved',
+            },
+          },
+          409,
+        ),
+    });
+    await expect(alreadyResolved.decideApproval('ses_1', 'apr_1', 'denied')).rejects.toMatchObject({
+      code: 'approval.already_resolved',
+      status: 409,
+    });
+  });
+
   it('does not use browser storage or log the token', () => {
     const source = readFileSync(
       new URL('../../packages/ui/src/host-client.ts', import.meta.url),
