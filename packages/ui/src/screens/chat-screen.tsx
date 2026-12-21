@@ -4,6 +4,7 @@ import {
   HostClientError,
   type HostClient,
   type HostMessage,
+  type HostRunEvent,
   type HostSession,
 } from '../host-client.js';
 import { translate, type Language, type TranslationKey } from '../i18n.js';
@@ -25,6 +26,42 @@ function messageLabel(role: HostMessage['role'], t: (key: TranslationKey) => str
   return t('tool');
 }
 
+interface ToolActivityEntry {
+  readonly callId: string;
+  readonly toolName: string;
+  readonly status: 'running' | 'ok' | 'failed';
+  readonly output?: string;
+}
+
+function readEventText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function applyToolEvent(
+  current: readonly ToolActivityEntry[],
+  event: HostRunEvent,
+): readonly ToolActivityEntry[] {
+  const callId = readEventText(event.payload['callId']);
+  if (!callId) {
+    return current;
+  }
+  const toolName = readEventText(event.payload['toolName']) ?? 'tool';
+  if (event.type === 'tool.call.started') {
+    if (current.some((entry) => entry.callId === callId)) {
+      return current;
+    }
+    return [...current, { callId, toolName, status: 'running' }];
+  }
+  const status = event.payload['ok'] === true ? ('ok' as const) : ('failed' as const);
+  const output = typeof event.payload['output'] === 'string' ? event.payload['output'] : '';
+  if (current.some((entry) => entry.callId === callId)) {
+    return current.map((entry) =>
+      entry.callId === callId ? { ...entry, toolName, status, output } : entry,
+    );
+  }
+  return [...current, { callId, toolName, status, output }];
+}
+
 /**
  * The conversation screen: local session list, messages, explicit send and cancel states.
  * It never talks to a provider directly; all requests go through the typed host client.
@@ -44,6 +81,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
   const [cancelling, setCancelling] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [runNotice, setRunNotice] = useState<string | null>(null);
+  const [toolActivity, setToolActivity] = useState<readonly ToolActivityEntry[]>([]);
   const runController = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -145,6 +183,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
       setMessagesError(null);
       setRunError(null);
       setRunNotice(null);
+      setToolActivity([]);
     } catch (error) {
       setSessionsError(describeHostError(error, language));
     } finally {
@@ -177,6 +216,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
     }
     setRunError(null);
     setRunNotice(null);
+    setToolActivity([]);
     setInput('');
     let sessionId = selectedId;
     let optimistic = false;
@@ -211,6 +251,12 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
         onEvent: (runEvent) => {
           if (runEvent.type === 'run.aborted') {
             setRunNotice(t('stopped'));
+          }
+          if (
+            runEvent.type === 'tool.call.started' ||
+            runEvent.type === 'tool.call.completed'
+          ) {
+            setToolActivity((current) => applyToolEvent(current, runEvent));
           }
         },
         onError: (error) => {
@@ -295,6 +341,7 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
                         setMessagesError(null);
                         setRunError(null);
                         setRunNotice(null);
+                        setToolActivity([]);
                       }}
                       aria-current={active ? 'true' : undefined}
                       className={`w-full rounded-md border px-3 py-2 text-start text-sm transition-colors ${
@@ -366,6 +413,53 @@ export function ChatScreen({ client, language }: ChatScreenProps) {
             );
           })}
         </div>
+
+        {toolActivity.length > 0 ? (
+          <section
+            aria-label={t('toolActivityTitle')}
+            className="mt-3 flex flex-col gap-2 rounded-md border border-[var(--pg-border)] bg-[var(--pg-surface)] p-3"
+          >
+            <h3 className="text-xs font-semibold text-[var(--pg-text)]">
+              {t('toolActivityTitle')}
+            </h3>
+            <ul className="flex flex-col gap-2">
+              {toolActivity.map((entry) => (
+                <li
+                  key={entry.callId}
+                  className="rounded-md border border-[var(--pg-border)] bg-[var(--pg-background)] px-2 py-1.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span dir="auto" className="font-mono font-medium text-[var(--pg-text)]">
+                      {entry.toolName}
+                    </span>
+                    <span
+                      className={
+                        entry.status === 'failed'
+                          ? 'text-[var(--pg-danger)]'
+                          : 'text-[var(--pg-text-muted)]'
+                      }
+                    >
+                      {entry.status === 'running'
+                        ? t('toolCallRunning')
+                        : entry.status === 'ok'
+                          ? t('toolCallCompleted')
+                          : t('toolCallFailed')}
+                    </span>
+                  </div>
+                  {entry.output !== undefined && entry.output.length > 0 ? (
+                    <pre
+                      dir="auto"
+                      aria-label={t('toolOutputLabel')}
+                      className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-[var(--pg-text-muted)]"
+                    >
+                      {entry.output}
+                    </pre>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
 
         <form onSubmit={(event) => void handleSubmit(event)} className="mt-3 flex flex-col gap-2">
           <label
