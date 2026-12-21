@@ -12,8 +12,8 @@
                                |
 +----------------------- apps/server -------------------------+
 | Fastify engine host: GET /health, sessions, messages,       |
-| settings, provider key routes, workspace routes, SSE run    |
-| bridge and cancel. Read-only workspace tools in tools/.     |
+| settings, provider key routes, workspace routes, approval   |
+| routes, SSE run bridge and cancel. Read-only tools in tools/.|
 | Token auth and exact-origin CORS. SQLite store (node:sqlite),|
 | OS keychain adapter (@napi-rs/keyring, lazy).               |
 +------------------+-----------------------------+-----------+
@@ -37,7 +37,8 @@
 - **Host layer** (`apps/server`) runs the engine locally, exposes authenticated local HTTP and
   SSE routes, implements the `SessionStore` port with a SQLite file and the `SecretStore` port
   with the OS keychain. S5.2 adds the read-only workspace tools in `apps/server/src/tools/`
-  and the `WorkspaceStore` SQLite adapter.
+  and the `WorkspaceStore` SQLite adapter. S5.3a adds the in-memory approval broker in
+  `apps/server/src/approvals/` and the approval routes.
 - **Provider layer** (`packages/providers`) implements the `Provider` interface from core. S3
   registers only `openai`. Provider tests use an injected transport, so no network call happens
   in tests.
@@ -62,22 +63,22 @@ build order is core, providers, then server.
 
 `packages/core/src/types.ts` defines `EngineEvent` as a discriminated union on `type`:
 
-| Type | Payload | Meaning |
-| --- | --- | --- |
-| `session.created` | `{ session }` | A session record exists. |
-| `session.closed` | `{ reason: 'user' \| 'engine' \| 'error' }` | A session ended. |
-| `message.received` | `{ messageId, role, text }` | A message arrived in a session. |
-| `engine.error` | `{ code, message }` | The engine reports an error. |
-| `run.started` | `{ runId, userMessageId }` | One agent loop call started. |
-| `run.completed` | `{ runId, turns }` | The assistant answered. |
-| `run.aborted` | `{ runId, reason: 'user' }` | The user stopped the run. |
-| `run.failed` | `{ runId, code, message }` | The run failed. |
-| `turn.started` | `{ runId, turnId, index }` | One provider call started. |
-| `turn.completed` | `{ runId, turnId, index, stopReason }` | The provider call ended. |
-| `tool.call.started` | `{ runId, turnId, callId, toolName }` | A tool call started. |
-| `tool.call.completed` | `{ runId, turnId, callId, toolName, ok, output }` | A tool call ended. |
-| `approval.requested` | `{ approvalId, runId, kind, summary }` | A run asks the owner to approve an action (S5.1 contract). |
-| `approval.resolved` | `{ approvalId, runId, decision }` | The owner answered an approval request (S5.1 contract). |
+| Type                  | Payload                                           | Meaning                                                                    |
+| --------------------- | ------------------------------------------------- | -------------------------------------------------------------------------- |
+| `session.created`     | `{ session }`                                     | A session record exists.                                                   |
+| `session.closed`      | `{ reason: 'user' \| 'engine' \| 'error' }`       | A session ended.                                                           |
+| `message.received`    | `{ messageId, role, text }`                       | A message arrived in a session.                                            |
+| `engine.error`        | `{ code, message }`                               | The engine reports an error.                                               |
+| `run.started`         | `{ runId, userMessageId }`                        | One agent loop call started.                                               |
+| `run.completed`       | `{ runId, turns }`                                | The assistant answered.                                                    |
+| `run.aborted`         | `{ runId, reason: 'user' }`                       | The user stopped the run.                                                  |
+| `run.failed`          | `{ runId, code, message }`                        | The run failed.                                                            |
+| `turn.started`        | `{ runId, turnId, index }`                        | One provider call started.                                                 |
+| `turn.completed`      | `{ runId, turnId, index, stopReason }`            | The provider call ended.                                                   |
+| `tool.call.started`   | `{ runId, turnId, callId, toolName }`             | A tool call started.                                                       |
+| `tool.call.completed` | `{ runId, turnId, callId, toolName, ok, output }` | A tool call ended.                                                         |
+| `approval.requested`  | `{ approvalId, runId, kind, summary }`            | A run asks the owner to approve an action (S5.1 contract; S5.3a emits it). |
+| `approval.resolved`   | `{ approvalId, runId, decision }`                 | The owner answered an approval request (S5.1 contract; S5.3a emits it).    |
 
 `stopReason` is `text`, `tool-calls`, `aborted` or `error`.
 
@@ -86,7 +87,7 @@ Every event has `id`, `sessionId`, `timestamp` (ISO 8601 UTC) and `payload`. The
 consumer that handles that type.
 
 The four first types are unchanged since S1. S2 adds the run and turn types. S5.1 adds the two
-approval contracts; S5.2 does not emit them.
+approval contracts; S5.2 does not emit them and S5.3a emits them with the same payload fields.
 
 ## Agent loop
 
@@ -118,6 +119,13 @@ provider returns tool calls, the loop adds an assistant message with `toolCalls`
 result messages, because OpenAI needs that order. `toolCalls` is optional on `ProviderMessage`,
 so old messages stay valid.
 
+Every tool context carries `callId`. When the host passes `resolveApproval` to the loop, the
+context also carries `requestApproval`: the loop opens one ticket, emits `approval.requested`
+with the exact four-field payload, waits for the result and emits `approval.resolved`
+(`approved` or `denied`). A denied, expired or cancelled result returns that exact status to
+the tool. On abort the wait settles as `cancelled` and the run ends with `run.aborted`. Without
+a resolver, tools get no `requestApproval` and no approval event.
+
 ## Storage
 
 `packages/core/src/storage.ts` declares the port: `SessionStore` with `createSession`,
@@ -127,12 +135,12 @@ fields; old rows without them read back exactly as before.
 
 `apps/server/src/storage/` implements it:
 
-| File | Role |
-| --- | --- |
-| `session-store.ts` | `createSqliteStore`: opens the file, migrates, runs the queries. |
-| `migrations.ts` | Numbered migration list and `applyMigrations`. |
-| `database.ts` | `openDatabase`: creates the folder, sets WAL, foreign keys, timeout. |
-| `paths.ts` | App data folder per platform, `PENGUIN_DATA_DIR` override. |
+| File               | Role                                                                 |
+| ------------------ | -------------------------------------------------------------------- |
+| `session-store.ts` | `createSqliteStore`: opens the file, migrates, runs the queries.     |
+| `migrations.ts`    | Numbered migration list and `applyMigrations`.                       |
+| `database.ts`      | `openDatabase`: creates the folder, sets WAL, foreign keys, timeout. |
+| `paths.ts`         | App data folder per platform, `PENGUIN_DATA_DIR` override.           |
 
 Rules:
 
@@ -179,32 +187,44 @@ service name is `ai.penguin.desktop` and entries are `provider.<id>.apiKey`. See
 `apps/server/src/app.ts` builds the host. `GET /health` is unchanged. When a store is given,
 `apps/server/src/routes.ts` adds:
 
-| Method | Path | Result |
-| --- | --- | --- |
-| POST | `/sessions` | 201 `{ session }`, 400 without a title |
-| GET | `/sessions` | 200 `{ sessions }` |
-| GET | `/sessions/:id` | 200 `{ session, messages }`, 404 if unknown |
-| POST | `/sessions/:id/messages` | 201 `{ message }`, 400 or 404 |
-| GET | `/sessions/:id/messages` | 200 `{ messages }`, 404 if unknown |
-| GET | `/settings/:key` | 200 `{ key, value }`, 404 if unset |
-| PUT | `/settings/:key` | 200 `{ key, value }`, 400 without a string |
+| Method | Path                     | Result                                      |
+| ------ | ------------------------ | ------------------------------------------- |
+| POST   | `/sessions`              | 201 `{ session }`, 400 without a title      |
+| GET    | `/sessions`              | 200 `{ sessions }`                          |
+| GET    | `/sessions/:id`          | 200 `{ session, messages }`, 404 if unknown |
+| POST   | `/sessions/:id/messages` | 201 `{ message }`, 400 or 404               |
+| GET    | `/sessions/:id/messages` | 200 `{ messages }`, 404 if unknown          |
+| GET    | `/settings/:key`         | 200 `{ key, value }`, 404 if unset          |
+| PUT    | `/settings/:key`         | 200 `{ key, value }`, 400 without a string  |
 
 When the store also implements `WorkspaceStore`, `apps/server/src/routes-workspaces.ts` adds the
 workspace and session-workspace routes from ADR 0018. When both a store and a secret store are
 given, `apps/server/src/routes-providers.ts` adds:
 
-| Method | Path | Result |
-| --- | --- | --- |
-| GET | `/providers` | 200 `{ providers: [{ id, configured }], active }` |
-| PUT | `/providers/:id/key` | 200 `{ provider: { id, configured: true } }`, 400/404 |
-| DELETE | `/providers/:id/key` | 200 `{ provider: { id, configured: false } }`, 404 |
+| Method | Path                 | Result                                                |
+| ------ | -------------------- | ----------------------------------------------------- |
+| GET    | `/providers`         | 200 `{ providers: [{ id, configured }], active }`     |
+| PUT    | `/providers/:id/key` | 200 `{ provider: { id, configured: true } }`, 400/404 |
+| DELETE | `/providers/:id/key` | 200 `{ provider: { id, configured: false } }`, 404    |
 
 When a run bridge is present, `apps/server/src/routes-runs.ts` adds:
 
-| Method | Path | Result |
-| --- | --- | --- |
-| POST | `/sessions/:id/runs` | 200 SSE engine events, 400, 404, or 409 `run.in_progress` |
-| POST | `/sessions/:id/runs/cancel` | 200 `{ cancelled: true }`, 404, or 409 `run.not_running` |
+| Method | Path                        | Result                                                    |
+| ------ | --------------------------- | --------------------------------------------------------- |
+| POST   | `/sessions/:id/runs`        | 200 SSE engine events, 400, 404, or 409 `run.in_progress` |
+| POST   | `/sessions/:id/runs/cancel` | 200 `{ cancelled: true }`, 404, or 409 `run.not_running`  |
+
+The approval broker in `apps/server/src/approvals/approval-broker.ts` is in memory and stores no
+row. `apps/server/src/routes-approvals.ts` adds:
+
+| Method | Path                                           | Result                                                                                    |
+| ------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| GET    | `/sessions/:id/approvals/:approvalId`          | 200 `{ approval }` with `no-store`, 404 `session.not_found`, 404 `approval.not_found`     |
+| POST   | `/sessions/:id/approvals/:approvalId/decision` | 200 `{ approval }`, 400 `approval.decision_invalid`, 404, 409 `approval.already_resolved` |
+
+Pending requests expire after 120 seconds and become `expired` (denied). Run cancel, client
+disconnect and server close move pending requests to `cancelled`. There is no PATCH route. The
+approval view has no fingerprint and no file content.
 
 The active settings are `provider.id` and `provider.model`. No route ever returns a key.
 Store failure returns 503 with a clear code and no file fallback. Errors use
@@ -256,48 +276,55 @@ list. It does not execute tools.
 read-only workspace tools in `apps/server/src/tools/`:
 
 - `fs_list`: lists a folder inside the linked workspace and hides sensitive entries and links.
-- `fs_read`: reads one UTF-8 text file up to 256 KiB; binary, oversized and sensitive files
-  fail with `file.binary`, `file.too_large` and `file.sensitive_blocked`.
+- `fs_read`: reads one UTF-8 text file up to 256 KiB; binary and oversized files fail with
+  `file.binary` and `file.too_large`. Always-blocked names (any `.git` segment, `*.pem`,
+  `*.key`, `id_rsa*`, `.npmrc`) fail with `file.sensitive_blocked`. Approvable names (`.env`,
+  `.env.*`, `credentials*`, `secrets*`, `wp-config.php`) ask for one explicit approval per
+  read when `requestApproval` exists; deny, expiry or cancel fail with `approval.*`. A tool
+  context without `requestApproval` keeps the direct `file.sensitive_blocked`.
 - `fs_search`: case-insensitive text search with bounded files, matches, depth and output.
 
 Every path goes through `resolveWorkspacePath` (ADR 0017). Inputs are validated against strict
 schemas. The tools create, edit and delete nothing and start no process. They are offered only
-when the session is bound to a workspace. See ADR 0019 and `docs/decisions/0011-in-memory-tool-registry.md`.
+when the session is bound to a workspace. S5.3a adds no write, edit, delete or command tool and
+no migration. See ADR 0019, ADR 0020 and `docs/decisions/0011-in-memory-tool-registry.md`.
 
 ## Folder map
 
-| Path | Role |
-| --- | --- |
-| `apps/desktop/src-tauri` | Rust crate, window config, capabilities, icons |
-| `apps/desktop/src` | React entry that renders `AppShell` |
-| `apps/web/src` | Same entry for the browser |
-| `apps/server/src/app.ts` | Fastify app builder, guards and health route |
-| `apps/server/src/auth.ts` | Local token check, loopback host and CORS allow-list |
-| `apps/server/src/routes.ts` | Session, message and settings routes |
-| `apps/server/src/routes-providers.ts` | Provider key and status routes |
-| `apps/server/src/routes-runs.ts` | SSE run bridge, run lock, cancel and message storage |
-| `apps/server/src/routes-workspaces.ts` | Workspace and session-workspace routes |
-| `apps/server/src/providers` | Provider service: settings + key -> `Provider` |
-| `apps/server/src/secrets` | OS keychain `SecretStore` adapter, lazy load, Linux pin |
-| `apps/server/src/storage` | SQLite store, migrations, database and path helpers |
-| `apps/server/src/workspaces` | Path guard and workspace registry service |
-| `apps/server/src/tools` | Read-only workspace tools and sensitive path matcher |
-| `apps/server/src/index.ts` | Open the store, listen, signals, graceful close |
-| `packages/core/src` | Types, events, session, tool registry, provider, tools, store and secret ports, workspace contracts, and the agent loop |
-| `packages/providers/src` | Registry, errors, redaction, OpenAI adapter and mapping |
-| `packages/providers/src/openai` | Transport, request/response mapping and the adapter |
-| `packages/ui/src/tokens.ts` | Source of truth for spacing, colour and type scale |
-| `packages/ui/src/tokens.css` | CSS custom properties for light and dark |
-| `packages/ui/src/primitives` | Button, Panel, AppBar |
-| `packages/ui/src/host-client.ts` | Typed host client, auth header, SSE parser and cancel |
-| `packages/ui/src/i18n.ts` | Arabic and English messages, RTL/LTR direction |
-| `packages/ui/src/screens` | Chat, workspace and provider settings screens |
-| `packages/ui/src/app-shell.tsx` | Navigation, language, theme and connection form |
-| `config` | ESLint flat config |
-| `tests/unit` | Core, loop, tools, auth, client, tokens and rendered UI tests |
-| `tests/integration` | Host routes, run bridge and the SQLite store through real files |
-| `tests/e2e` | Playwright browser test |
-| `scripts` | Environment check, icon generator |
+| Path                                   | Role                                                                                                                    |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `apps/desktop/src-tauri`               | Rust crate, window config, capabilities, icons                                                                          |
+| `apps/desktop/src`                     | React entry that renders `AppShell`                                                                                     |
+| `apps/web/src`                         | Same entry for the browser                                                                                              |
+| `apps/server/src/app.ts`               | Fastify app builder, guards and health route                                                                            |
+| `apps/server/src/auth.ts`              | Local token check, loopback host and CORS allow-list                                                                    |
+| `apps/server/src/routes.ts`            | Session, message and settings routes                                                                                    |
+| `apps/server/src/routes-providers.ts`  | Provider key and status routes                                                                                          |
+| `apps/server/src/routes-runs.ts`       | SSE run bridge, run lock, cancel, approval resolver wiring and message storage                                          |
+| `apps/server/src/routes-approvals.ts`  | Approval detail and decision routes                                                                                     |
+| `apps/server/src/approvals`            | In-memory approval broker and state machine                                                                             |
+| `apps/server/src/routes-workspaces.ts` | Workspace and session-workspace routes                                                                                  |
+| `apps/server/src/providers`            | Provider service: settings + key -> `Provider`                                                                          |
+| `apps/server/src/secrets`              | OS keychain `SecretStore` adapter, lazy load, Linux pin                                                                 |
+| `apps/server/src/storage`              | SQLite store, migrations, database and path helpers                                                                     |
+| `apps/server/src/workspaces`           | Path guard and workspace registry service                                                                               |
+| `apps/server/src/tools`                | Read-only workspace tools and sensitive path matcher                                                                    |
+| `apps/server/src/index.ts`             | Open the store, listen, signals, graceful close                                                                         |
+| `packages/core/src`                    | Types, events, session, tool registry, provider, tools, store and secret ports, workspace contracts, and the agent loop |
+| `packages/providers/src`               | Registry, errors, redaction, OpenAI adapter and mapping                                                                 |
+| `packages/providers/src/openai`        | Transport, request/response mapping and the adapter                                                                     |
+| `packages/ui/src/tokens.ts`            | Source of truth for spacing, colour and type scale                                                                      |
+| `packages/ui/src/tokens.css`           | CSS custom properties for light and dark                                                                                |
+| `packages/ui/src/primitives`           | Button, Panel, AppBar                                                                                                   |
+| `packages/ui/src/host-client.ts`       | Typed host client, auth header, SSE parser and cancel                                                                   |
+| `packages/ui/src/i18n.ts`              | Arabic and English messages, RTL/LTR direction                                                                          |
+| `packages/ui/src/screens`              | Chat, approval card, workspace and provider settings screens                                                            |
+| `packages/ui/src/app-shell.tsx`        | Navigation, language, theme and connection form                                                                         |
+| `config`                               | ESLint flat config                                                                                                      |
+| `tests/unit`                           | Core, loop, tools, auth, client, tokens and rendered UI tests                                                           |
+| `tests/integration`                    | Host routes, run bridge and the SQLite store through real files                                                         |
+| `tests/e2e`                            | Playwright browser test                                                                                                 |
+| `scripts`                              | Environment check, icon generator                                                                                       |
 
 ## Desktop window
 
