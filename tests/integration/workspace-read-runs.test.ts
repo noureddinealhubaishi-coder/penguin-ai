@@ -328,10 +328,15 @@ describe('workspace read tools in the agent run', () => {
     expect(requests[0]?.model).toBe('fake-s5-model');
     expect(requests[0]?.messages).toEqual([{ role: 'user', content: 'Inspect the project' }]);
     const offered = (requests[0]?.tools ?? []).map((tool) => tool.function?.name);
-    expect(offered).toEqual(['fs_list', 'fs_read', 'fs_search']);
-    for (const forbidden of ['fs_create', 'fs_edit', 'fs_delete', 'cmd_run']) {
-      expect(offered).not.toContain(forbidden);
-    }
+    expect(offered).toEqual([
+      'fs_list',
+      'fs_read',
+      'fs_search',
+      'fs_create',
+      'fs_edit',
+      'fs_delete',
+    ]);
+    expect(offered).not.toContain('cmd_run');
 
     const secondMessages = requests[1]?.messages ?? [];
     expect(secondMessages[0]).toEqual({ role: 'user', content: 'Inspect the project' });
@@ -421,6 +426,9 @@ describe('workspace read tools in the agent run', () => {
       'fs_list',
       'fs_read',
       'fs_search',
+      'fs_create',
+      'fs_edit',
+      'fs_delete',
     ]);
     expect(secondRequests[0]?.messages).toEqual([
       { role: 'user', content: 'First question' },
