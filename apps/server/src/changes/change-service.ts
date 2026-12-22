@@ -57,6 +57,20 @@ export interface ChangeService {
   readonly listSession: (sessionId: SessionId, query?: ChangeListQuery) => ChangePage;
 }
 
+/** True when a value carries the change store methods. */
+export function isChangeStore(value: unknown): value is ChangeStore {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const candidate = value as Partial<ChangeStore>;
+  return (
+    typeof candidate.insertChange === 'function' &&
+    typeof candidate.getChange === 'function' &&
+    typeof candidate.listWorkspaceChanges === 'function' &&
+    typeof candidate.listSessionChanges === 'function'
+  );
+}
+
 function requireText(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new ChangeServiceError('change.invalid_input', `${field} must not be empty`);

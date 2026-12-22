@@ -15,7 +15,8 @@ import type { ProviderService } from './providers/provider-service.js';
 import { SecretStoreError } from './secrets/os-keychain.js';
 import { corsHeaders, isAllowedOrigin } from './auth.js';
 import type { ApprovalBroker } from './approvals/approval-broker.js';
-import { createWorkspaceReadTools } from './tools/index.js';
+import { createChangeService, isChangeStore, type ChangeService } from './changes/index.js';
+import { createWorkspaceReadTools, createWorkspaceWriteTools } from './tools/index.js';
 import type { WorkspaceService } from './workspaces/workspace-service.js';
 
 export interface RunRoutesOptions {
@@ -27,6 +28,11 @@ export interface RunRoutesOptions {
   readonly providerTransport?: ProviderTransport;
   /** In-memory approval broker. Without it no tool gets an approval coordinator. */
   readonly approvalBroker?: ApprovalBroker;
+  /**
+   * Change recording service. When omitted, a store that carries the change store methods gets
+   * a default service; without a broker or a change service a bound session stays read-only.
+   */
+  readonly changeService?: ChangeService;
 }
 
 interface ErrorBody {
@@ -101,6 +107,8 @@ export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOption
   const store = options.store;
   const providerService = options.providerService;
   const approvalBroker = options.approvalBroker;
+  const changeService =
+    options.changeService ?? (isChangeStore(store) ? createChangeService({ store }) : undefined);
   const activeRuns = new Map<SessionId, AbortController>();
   const resolveApproval: ApprovalResolver | undefined = approvalBroker
     ? (request, approvalContext) => {
@@ -109,7 +117,32 @@ export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOption
           const value = details[key];
           return typeof value === 'string' && value.length > 0 ? value : undefined;
         };
+        const nullableDetail = (key: string): string | null | undefined => {
+          const value = details[key];
+          if (value === null) {
+            return null;
+          }
+          return typeof value === 'string' && value.length > 0 ? value : undefined;
+        };
+        const numberDetail = (key: string): number | undefined => {
+          const value = details[key];
+          return typeof value === 'number' && Number.isInteger(value) && value >= 0
+            ? value
+            : undefined;
+        };
+        const booleanDetail = (key: string): boolean | undefined => {
+          const value = details[key];
+          return typeof value === 'boolean' ? value : undefined;
+        };
         const path = detail('path');
+        const planHash = detail('planHash');
+        const baseHash = nullableDetail('baseHash');
+        const newHash = nullableDetail('newHash');
+        const additions = numberDetail('additions');
+        const deletions = numberDetail('deletions');
+        const diff = detail('diff');
+        const diffTruncated = booleanDetail('diffTruncated');
+        const newFile = booleanDetail('newFile');
         return approvalBroker.open(
           {
             sessionId: approvalContext.sessionId,
@@ -122,6 +155,14 @@ export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOption
             reason: detail('reason') ?? 'Approval requested',
             reasonCode: detail('reasonCode') ?? 'tool_action',
             summary: request.summary,
+            ...(planHash !== undefined ? { planHash } : {}),
+            ...(baseHash !== undefined ? { baseHash } : {}),
+            ...(newHash !== undefined ? { newHash } : {}),
+            ...(additions !== undefined ? { additions } : {}),
+            ...(deletions !== undefined ? { deletions } : {}),
+            ...(diff !== undefined ? { diff } : {}),
+            ...(diffTruncated !== undefined ? { diffTruncated } : {}),
+            ...(newFile !== undefined ? { newFile } : {}),
           },
           approvalContext.signal,
         );
@@ -248,7 +289,16 @@ export function registerRunRoutes(app: FastifyInstance, options: RunRoutesOption
         try {
           const { workspace } = options.workspaceService.getSessionWorkspace(sessionId);
           if (workspace) {
-            tools = createWorkspaceReadTools({ root: workspace.rootPath });
+            const readTools = createWorkspaceReadTools({ root: workspace.rootPath });
+            const writeTools =
+              approvalBroker && changeService
+                ? createWorkspaceWriteTools({
+                    root: workspace.rootPath,
+                    workspaceId: workspace.id,
+                    changes: changeService,
+                  })
+                : [];
+            tools = [...readTools, ...writeTools];
           }
         } catch {
           tools = [];

@@ -3,6 +3,8 @@ import type { ApprovalDecision, ApprovalKind, ApprovalStatus, ApprovalTicket } f
 
 /** Approval lifetime in milliseconds. After it passes the request becomes `expired` (denied). */
 export const APPROVAL_TTL_MS = 120_000;
+/** Time a resolved approval stays readable before its record is removed, in milliseconds. */
+export const APPROVAL_RETENTION_MS = 10 * 60 * 1000;
 
 export interface ApprovalOpenInput {
   readonly sessionId: string;
@@ -15,12 +17,26 @@ export interface ApprovalOpenInput {
   readonly reason: string;
   readonly reasonCode: string;
   readonly summary: string;
+  /** Fingerprint of the planned change. It never appears in the public view. */
+  readonly planHash?: string;
+  /** Optional details of a planned workspace change. Shown only in the token-protected view. */
+  readonly baseHash?: string | null;
+  readonly newHash?: string | null;
+  readonly additions?: number;
+  readonly deletions?: number;
+  readonly diff?: string;
+  readonly diffTruncated?: boolean;
+  readonly newFile?: boolean;
 }
 
 /** Stored status includes `pending`; only the four terminal states can resolve a request. */
 export type ApprovalRecordStatus = 'pending' | ApprovalStatus;
 
-/** Public view of an approval request. It never holds file content or the request fingerprint. */
+/**
+ * Public view of an approval request. It never holds the request fingerprint or the plan hash.
+ * The optional change fields are served only by the token-protected approval route and never
+ * reach the event stream.
+ */
 export interface ApprovalView {
   readonly approvalId: string;
   readonly sessionId: string;
@@ -33,6 +49,13 @@ export interface ApprovalView {
   readonly reason: string;
   readonly reasonCode: string;
   readonly summary: string;
+  readonly baseHash?: string | null;
+  readonly newHash?: string | null;
+  readonly additions?: number;
+  readonly deletions?: number;
+  readonly diff?: string;
+  readonly diffTruncated?: boolean;
+  readonly newFile?: boolean;
   readonly status: ApprovalRecordStatus;
   readonly createdAt: string;
   readonly expiresAt: string;
@@ -52,6 +75,13 @@ interface ApprovalEntry {
   readonly reason: string;
   readonly reasonCode: string;
   readonly summary: string;
+  readonly baseHash?: string | null;
+  readonly newHash?: string | null;
+  readonly additions?: number;
+  readonly deletions?: number;
+  readonly diff?: string;
+  readonly diffTruncated?: boolean;
+  readonly newFile?: boolean;
   readonly fingerprint: string;
   readonly createdAt: string;
   readonly expiresAt: string;
@@ -59,6 +89,7 @@ interface ApprovalEntry {
   resolvedAt?: string;
   decision?: ApprovalDecision;
   timer?: ReturnType<typeof setTimeout>;
+  cleanupTimer?: ReturnType<typeof setTimeout>;
   signal?: AbortSignal;
   onAbort?: () => void;
   resolve?: (status: ApprovalStatus) => void;
@@ -79,10 +110,13 @@ export interface ApprovalBrokerOptions {
   readonly createApprovalId?: () => string;
   /** Lifetime of one request in milliseconds. Defaults to 120 seconds. */
   readonly expiryMs?: number;
+  /** Time a resolved approval stays readable before removal. Defaults to 10 minutes. */
+  readonly retentionMs?: number;
 }
 
 export interface ApprovalBroker {
   readonly expiryMs: number;
+  readonly retentionMs: number;
   /** Opens one pending request. The id is bound to session, run, call, tool and fingerprint. */
   readonly open: (input: ApprovalOpenInput, signal?: AbortSignal) => ApprovalTicket;
   /** Returns the request only when it belongs to the given session. */
@@ -112,6 +146,13 @@ function toView(entry: ApprovalEntry): ApprovalView {
     reason: entry.reason,
     reasonCode: entry.reasonCode,
     summary: entry.summary,
+    ...(entry.baseHash !== undefined ? { baseHash: entry.baseHash } : {}),
+    ...(entry.newHash !== undefined ? { newHash: entry.newHash } : {}),
+    ...(entry.additions !== undefined ? { additions: entry.additions } : {}),
+    ...(entry.deletions !== undefined ? { deletions: entry.deletions } : {}),
+    ...(entry.diff !== undefined ? { diff: entry.diff } : {}),
+    ...(entry.diffTruncated !== undefined ? { diffTruncated: entry.diffTruncated } : {}),
+    ...(entry.newFile !== undefined ? { newFile: entry.newFile } : {}),
     status: entry.status,
     createdAt: entry.createdAt,
     expiresAt: entry.expiresAt,
@@ -120,8 +161,11 @@ function toView(entry: ApprovalEntry): ApprovalView {
   });
 }
 
-/** Stable hash of the request identity. It links the approval to one session/run/call/request. */
-function fingerprintOf(input: ApprovalOpenInput): string {
+/**
+ * Stable hash of the request identity. It links the approval to one session/run/call/request
+ * and to the plan hash, which itself covers the real new content through `newTextHash`.
+ */
+export function approvalFingerprintOf(input: ApprovalOpenInput): string {
   const canonical = JSON.stringify({
     sessionId: input.sessionId,
     runId: input.runId,
@@ -132,6 +176,9 @@ function fingerprintOf(input: ApprovalOpenInput): string {
     path: input.path ?? null,
     reasonCode: input.reasonCode,
     summary: input.summary,
+    planHash: input.planHash ?? null,
+    baseHash: input.baseHash ?? null,
+    newHash: input.newHash ?? null,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
@@ -147,6 +194,10 @@ export function createApprovalBroker(options: ApprovalBrokerOptions = {}): Appro
   const expiryMs = options.expiryMs ?? APPROVAL_TTL_MS;
   if (!Number.isFinite(expiryMs) || expiryMs <= 0) {
     throw new Error('Approval expiry must be a positive number of milliseconds');
+  }
+  const retentionMs = options.retentionMs ?? APPROVAL_RETENTION_MS;
+  if (!Number.isFinite(retentionMs) || retentionMs <= 0) {
+    throw new Error('Approval retention must be a positive number of milliseconds');
   }
   const entries = new Map<string, ApprovalEntry>();
 
@@ -175,6 +226,14 @@ export function createApprovalBroker(options: ApprovalBrokerOptions = {}): Appro
     const resolve = entry.resolve;
     entry.resolve = undefined;
     resolve?.(status);
+    // Only a resolved request gets a cleanup timer. Pending requests are never removed here.
+    const cleanupTimer = setTimeout(() => {
+      if (entries.get(entry.approvalId) === entry) {
+        entries.delete(entry.approvalId);
+      }
+    }, retentionMs);
+    (cleanupTimer as { unref?: () => void }).unref?.();
+    entry.cleanupTimer = cleanupTimer;
     return true;
   }
 
@@ -198,7 +257,14 @@ export function createApprovalBroker(options: ApprovalBrokerOptions = {}): Appro
       reason: input.reason,
       reasonCode: input.reasonCode,
       summary: input.summary,
-      fingerprint: fingerprintOf(input),
+      ...(input.baseHash !== undefined ? { baseHash: input.baseHash } : {}),
+      ...(input.newHash !== undefined ? { newHash: input.newHash } : {}),
+      ...(input.additions !== undefined ? { additions: input.additions } : {}),
+      ...(input.deletions !== undefined ? { deletions: input.deletions } : {}),
+      ...(input.diff !== undefined ? { diff: input.diff } : {}),
+      ...(input.diffTruncated !== undefined ? { diffTruncated: input.diffTruncated } : {}),
+      ...(input.newFile !== undefined ? { newFile: input.newFile } : {}),
+      fingerprint: approvalFingerprintOf(input),
       createdAt: createdAt.toISOString(),
       expiresAt,
       status: 'pending',
@@ -270,5 +336,5 @@ export function createApprovalBroker(options: ApprovalBrokerOptions = {}): Appro
     }
   }
 
-  return { expiryMs, open, get, decide, cancelRun, cancelAll };
+  return { expiryMs, retentionMs, open, get, decide, cancelRun, cancelAll };
 }

@@ -1,6 +1,7 @@
 export {
   ChangeServiceError,
   createChangeService,
+  isChangeStore,
   type ChangeService,
   type ChangeServiceErrorCode,
   type ChangeServiceOptions,
