@@ -136,6 +136,9 @@ jobs:
       - name: Run path guard tests on Windows
         run: pnpm vitest run tests/unit/path-guard.test.ts --reporter=verbose
 
+      - name: Run workspace write tests on Windows
+        run: pnpm vitest run tests/integration/file-write.windows.test.ts --reporter=verbose
+
   desktop-windows:
     name: Windows desktop installer
     runs-on: windows-latest
