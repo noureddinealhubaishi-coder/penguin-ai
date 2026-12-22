@@ -35,6 +35,23 @@ export type {
   ToolResult,
 } from './tools.js';
 export type { ChatMessage, SessionStore, StoredMessageRole } from './storage.js';
+export {
+  canonicalChangePlanText,
+  CHANGE_PLAN_CANONICAL_FIELDS,
+  CHANGE_PLAN_CANONICAL_VERSION,
+  computePlanHash,
+  DEFAULT_CHANGE_LIST_LIMIT,
+  MAX_CHANGE_LIST_LIMIT,
+  type ChangeAction,
+  type ChangeListQuery,
+  type ChangePage,
+  type ChangePlan,
+  type ChangePlanAction,
+  type ChangeRecord,
+  type ChangeStatus,
+  type ChangeStore,
+  type Sha256Hex,
+} from './changes.js';
 export type { SecretStore } from './secrets.js';
 export type { WorkspaceStore } from './workspace.js';
 export type {
