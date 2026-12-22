@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  APPROVAL_RETENTION_MS,
   APPROVAL_TTL_MS,
+  approvalFingerprintOf,
   createApprovalBroker,
   type ApprovalOpenInput,
 } from '../../apps/server/src/approvals/approval-broker';
@@ -170,5 +172,122 @@ describe('approval broker', () => {
     expect(() => createApprovalBroker({ expiryMs: 0 })).toThrow(
       'Approval expiry must be a positive number of milliseconds',
     );
+    expect(() => createApprovalBroker({ retentionMs: 0 })).toThrow(
+      'Approval retention must be a positive number of milliseconds',
+    );
+  });
+
+  it('puts the plan hash and the content hashes into the fingerprint without exposing them', () => {
+    const planHash = 'a'.repeat(64);
+    const newHash = 'b'.repeat(64);
+    const writeInput = input({
+      toolName: 'fs_create',
+      action: 'create',
+      path: 'notes/a.txt',
+      summary: 'Create workspace file: notes/a.txt',
+      reasonCode: 'workspace_write',
+      planHash,
+      baseHash: null,
+      newHash,
+      additions: 1,
+      deletions: 0,
+      diff: '--- /dev/null\n+++ b/notes/a.txt\n@@ -0,0 +1 @@\n+content',
+      diffTruncated: false,
+      newFile: true,
+    });
+
+    const baseFingerprint = approvalFingerprintOf(writeInput);
+    expect(baseFingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(approvalFingerprintOf({ ...writeInput })).toBe(baseFingerprint);
+    expect(approvalFingerprintOf({ ...writeInput, planHash: 'c'.repeat(64) })).not.toBe(
+      baseFingerprint,
+    );
+    expect(approvalFingerprintOf({ ...writeInput, newHash: 'd'.repeat(64) })).not.toBe(
+      baseFingerprint,
+    );
+    expect(approvalFingerprintOf({ ...writeInput, baseHash: null, newHash: 'e'.repeat(64) })).not.toBe(
+      baseFingerprint,
+    );
+
+    const broker = createApprovalBroker({ now: () => FIXED_NOW });
+    const ticket = broker.open(writeInput);
+    const view = broker.get('ses_1', ticket.approvalId);
+    expect(view).toEqual({
+      approvalId: ticket.approvalId,
+      sessionId: 'ses_1',
+      runId: 'run_1',
+      callId: 'call_1',
+      toolName: 'fs_create',
+      kind: 'tool',
+      action: 'create',
+      path: 'notes/a.txt',
+      reason: 'The file may contain secrets or credentials',
+      reasonCode: 'workspace_write',
+      summary: 'Create workspace file: notes/a.txt',
+      baseHash: null,
+      newHash,
+      additions: 1,
+      deletions: 0,
+      diff: writeInput.diff,
+      diffTruncated: false,
+      newFile: true,
+      status: 'pending',
+      createdAt: FIXED_NOW.toISOString(),
+      expiresAt: new Date(FIXED_NOW.getTime() + APPROVAL_TTL_MS).toISOString(),
+    });
+    expect(view).not.toHaveProperty('planHash');
+    expect(view).not.toHaveProperty('fingerprint');
+    expect(JSON.stringify(view)).not.toContain(planHash);
+    expect(JSON.stringify(view)).not.toContain(baseFingerprint);
+    broker.cancelAll();
+  });
+
+  it('removes a resolved approval exactly after 10 minutes and never removes a pending one', async () => {
+    vi.useFakeTimers();
+    try {
+      const broker = createApprovalBroker({ expiryMs: 3_600_000 });
+      expect(broker.retentionMs).toBe(APPROVAL_RETENTION_MS);
+      expect(APPROVAL_RETENTION_MS).toBe(10 * 60 * 1000);
+
+      const resolved = broker.open(input({ callId: 'call_1' }));
+      const pending = broker.open(input({ callId: 'call_2' }));
+      const decided = broker.decide('ses_1', resolved.approvalId, 'denied');
+      expect(decided.ok).toBe(true);
+
+      vi.advanceTimersByTime(APPROVAL_RETENTION_MS - 1);
+      expect(broker.get('ses_1', resolved.approvalId)?.status).toBe('denied');
+      vi.advanceTimersByTime(1);
+      expect(broker.get('ses_1', resolved.approvalId)).toBeUndefined();
+      expect(broker.decide('ses_1', resolved.approvalId, 'approved')).toEqual({
+        ok: false,
+        code: 'approval.not_found',
+      });
+      expect(broker.get('ses_1', pending.approvalId)?.status).toBe('pending');
+
+      vi.advanceTimersByTime(APPROVAL_RETENTION_MS);
+      expect(broker.get('ses_1', pending.approvalId)?.status).toBe('pending');
+
+      const otherResolved = broker.open(input({ callId: 'call_3' }));
+      broker.decide('ses_1', otherResolved.approvalId, 'approved');
+      vi.advanceTimersByTime(APPROVAL_RETENTION_MS);
+      expect(broker.get('ses_1', otherResolved.approvalId)).toBeUndefined();
+      expect(broker.get('ses_1', pending.approvalId)?.status).toBe('pending');
+
+      broker.cancelAll();
+      await expect(pending.result).resolves.toBe('cancelled');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('removes an expired approval after the retention delay and accepts a custom retention', async () => {
+    const broker = createApprovalBroker({ expiryMs: 20, retentionMs: 80 });
+    const ticket = broker.open(input());
+    await expect(ticket.result).resolves.toBe('expired');
+    expect(broker.get('ses_1', ticket.approvalId)?.status).toBe('expired');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(broker.get('ses_1', ticket.approvalId)?.status).toBe('expired');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(broker.get('ses_1', ticket.approvalId)).toBeUndefined();
   });
 });

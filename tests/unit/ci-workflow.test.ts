@@ -46,10 +46,11 @@ describe('CI workflow', () => {
     expect(workflow.jobs['desktop-windows']?.['runs-on']).toBe('windows-latest');
   });
 
-  it('runs the path guard tests on real Windows, including NTFS junctions', () => {
+  it('runs the path guard and workspace write tests on real Windows, including NTFS junctions', () => {
     expect(pnpmRuns(workflow.jobs['path-guard-windows'])).toEqual([
       'pnpm install --frozen-lockfile',
       'pnpm vitest run tests/unit/path-guard.test.ts --reporter=verbose',
+      'pnpm vitest run tests/integration/file-write.windows.test.ts --reporter=verbose',
     ]);
   });
 
