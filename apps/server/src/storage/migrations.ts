@@ -78,6 +78,34 @@ export const MIGRATIONS: readonly Migration[] = [
       `ALTER TABLE messages ADD COLUMN tool_name TEXT`,
     ],
   },
+  {
+    id: 5,
+    name: 'changes',
+    statements: [
+      `CREATE TABLE changes (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        tool_call_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        path TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('create', 'edit', 'delete', 'revert')),
+        before_text TEXT NULL,
+        after_text TEXT NULL,
+        before_hash TEXT NULL,
+        after_hash TEXT NULL,
+        additions INTEGER NOT NULL,
+        deletions INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('applied', 'reverted')),
+        reverts_change_id TEXT NULL,
+        created_at TEXT NOT NULL,
+        reverted_at TEXT NULL
+      )`,
+      `CREATE INDEX changes_ws_created_idx ON changes (workspace_id, created_at DESC)`,
+      `CREATE INDEX changes_session_created_idx ON changes (session_id, created_at DESC)`,
+    ],
+  },
 ];
 
 function validateMigrations(migrations: readonly Migration[]): void {

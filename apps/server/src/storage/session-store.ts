@@ -1,19 +1,27 @@
-import type {
-  ChatMessage,
-  ProviderToolCall,
-  Session,
-  SessionId,
-  SessionStore,
-  SessionWorkspaceBinding,
-  Workspace,
-  WorkspaceId,
-  WorkspaceStore,
+import {
+  DEFAULT_CHANGE_LIST_LIMIT,
+  MAX_CHANGE_LIST_LIMIT,
+  type ChangeAction,
+  type ChangeListQuery,
+  type ChangePage,
+  type ChangeRecord,
+  type ChangeStatus,
+  type ChangeStore,
+  type ChatMessage,
+  type ProviderToolCall,
+  type Session,
+  type SessionId,
+  type SessionStore,
+  type SessionWorkspaceBinding,
+  type Workspace,
+  type WorkspaceId,
+  type WorkspaceStore,
 } from '@penguin/core';
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './database.js';
 import { applyMigrations, listAppliedMigrations, type AppliedMigration } from './migrations.js';
 
-export interface SqliteStore extends SessionStore, WorkspaceStore {
+export interface SqliteStore extends SessionStore, WorkspaceStore, ChangeStore {
   readonly file: string;
   readonly appliedMigrations: () => readonly AppliedMigration[];
   readonly close: () => void;
@@ -52,6 +60,30 @@ interface SessionWorkspaceRow {
   readonly workspace_id: string;
   readonly bound_at: string;
 }
+
+interface ChangeRow {
+  readonly id: string;
+  readonly session_id: string;
+  readonly workspace_id: string;
+  readonly run_id: string;
+  readonly tool_call_id: string;
+  readonly tool_name: string;
+  readonly path: string;
+  readonly action: string;
+  readonly before_text: string | null;
+  readonly after_text: string | null;
+  readonly before_hash: string | null;
+  readonly after_hash: string | null;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly status: string;
+  readonly reverts_change_id: string | null;
+  readonly created_at: string;
+  readonly reverted_at: string | null;
+}
+
+const CHANGE_COLUMNS =
+  'id, session_id, workspace_id, run_id, tool_call_id, tool_name, path, action, before_text, after_text, before_hash, after_hash, additions, deletions, status, reverts_change_id, created_at, reverted_at';
 
 function toSession(row: SessionRow): Session {
   return Object.freeze({ id: row.id, title: row.title, createdAt: row.created_at });
@@ -126,6 +158,52 @@ function toSessionWorkspace(row: SessionWorkspaceRow): SessionWorkspaceBinding {
   });
 }
 
+function toChange(row: ChangeRow): ChangeRecord {
+  if (
+    row.action !== 'create' &&
+    row.action !== 'edit' &&
+    row.action !== 'delete' &&
+    row.action !== 'revert'
+  ) {
+    throw new Error(`Stored change has an unknown action: ${row.action}`);
+  }
+  if (row.status !== 'applied' && row.status !== 'reverted') {
+    throw new Error(`Stored change has an unknown status: ${row.status}`);
+  }
+  const action: ChangeAction = row.action;
+  const status: ChangeStatus = row.status;
+  return Object.freeze({
+    id: row.id,
+    sessionId: row.session_id,
+    workspaceId: row.workspace_id,
+    runId: row.run_id,
+    toolCallId: row.tool_call_id,
+    toolName: row.tool_name,
+    path: row.path,
+    action,
+    beforeText: row.before_text,
+    afterText: row.after_text,
+    beforeHash: row.before_hash,
+    afterHash: row.after_hash,
+    additions: row.additions,
+    deletions: row.deletions,
+    status,
+    revertsChangeId: row.reverts_change_id,
+    createdAt: row.created_at,
+    revertedAt: row.reverted_at,
+  });
+}
+
+function resolveChangeLimit(limit: number | undefined): number {
+  if (limit === undefined) {
+    return DEFAULT_CHANGE_LIST_LIMIT;
+  }
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error('Change list limit must be a positive integer');
+  }
+  return Math.min(limit, MAX_CHANGE_LIST_LIMIT);
+}
+
 function isUniqueViolation(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return message.includes('UNIQUE constraint failed');
@@ -185,6 +263,59 @@ export function createSqliteStore(file: string): SqliteStore {
   const deleteSessionWorkspace = database.prepare(
     'DELETE FROM session_workspaces WHERE session_id = ?',
   );
+  const selectChange = database.prepare(
+    `SELECT ${CHANGE_COLUMNS} FROM changes WHERE id = ? LIMIT 1`,
+  );
+  const insertChangeStatement = database.prepare(
+    `INSERT INTO changes (${CHANGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+
+  function selectChangePage(
+    column: 'workspace_id' | 'session_id',
+    value: string,
+    query: ChangeListQuery | undefined,
+  ): ChangePage {
+    const limit = resolveChangeLimit(query?.limit);
+    let rows: ChangeRow[];
+    if (query?.before !== undefined) {
+      const cursor = selectChange.get(query.before) as unknown as ChangeRow | undefined;
+      if (!cursor) {
+        throw new Error(`Change cursor not found: ${query.before}`);
+      }
+      rows = database
+        .prepare(
+          `SELECT ${CHANGE_COLUMNS} FROM changes
+           WHERE ${column} = ?
+             AND (created_at < ? OR (created_at = ? AND id < ?))
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(
+          value,
+          cursor.created_at,
+          cursor.created_at,
+          cursor.id,
+          limit + 1,
+        ) as unknown as ChangeRow[];
+    } else {
+      rows = database
+        .prepare(
+          `SELECT ${CHANGE_COLUMNS} FROM changes
+           WHERE ${column} = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(value, limit + 1) as unknown as ChangeRow[];
+    }
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const changes = Object.freeze(pageRows.map(toChange));
+    const last = changes[changes.length - 1];
+    return Object.freeze({
+      changes,
+      nextCursor: hasMore && last ? last.id : null,
+    });
+  }
 
   return {
     file,
@@ -297,8 +428,7 @@ export function createSqliteStore(file: string): SqliteStore {
         throw error;
       }
       const row = selectSessionWorkspace.get(binding.sessionId) as unknown as
-        | SessionWorkspaceRow
-        | undefined;
+        SessionWorkspaceRow | undefined;
       if (!row) {
         throw new Error(`Session workspace binding was not stored: ${binding.sessionId}`);
       }
@@ -306,13 +436,56 @@ export function createSqliteStore(file: string): SqliteStore {
     },
     getSessionWorkspace(sessionId: SessionId) {
       const row = selectSessionWorkspace.get(sessionId) as unknown as
-        | SessionWorkspaceRow
-        | undefined;
+        SessionWorkspaceRow | undefined;
       return row ? toSessionWorkspace(row) : undefined;
     },
     unbindSessionWorkspace(sessionId: SessionId) {
       const result = deleteSessionWorkspace.run(sessionId);
       return Number(result.changes) > 0;
+    },
+    insertChange(change: ChangeRecord) {
+      try {
+        insertChangeStatement.run(
+          change.id,
+          change.sessionId,
+          change.workspaceId,
+          change.runId,
+          change.toolCallId,
+          change.toolName,
+          change.path,
+          change.action,
+          change.beforeText,
+          change.afterText,
+          change.beforeHash,
+          change.afterHash,
+          change.additions,
+          change.deletions,
+          change.status,
+          change.revertsChangeId,
+          change.createdAt,
+          change.revertedAt,
+        );
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new Error(`Change already exists: ${change.id}`, { cause: error });
+        }
+        throw error;
+      }
+      const row = selectChange.get(change.id) as unknown as ChangeRow | undefined;
+      if (!row) {
+        throw new Error(`Change was not stored: ${change.id}`);
+      }
+      return toChange(row);
+    },
+    getChange(id: string) {
+      const row = selectChange.get(id) as unknown as ChangeRow | undefined;
+      return row ? toChange(row) : undefined;
+    },
+    listWorkspaceChanges(workspaceId: WorkspaceId, query?: ChangeListQuery) {
+      return selectChangePage('workspace_id', workspaceId, query);
+    },
+    listSessionChanges(sessionId: SessionId, query?: ChangeListQuery) {
+      return selectChangePage('session_id', sessionId, query);
     },
     close() {
       database.close();
