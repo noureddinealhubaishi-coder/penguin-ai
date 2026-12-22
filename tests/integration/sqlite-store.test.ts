@@ -464,6 +464,74 @@ describe('sqlite store', () => {
     store.close();
   });
 
+  it('lists changes with a default limit of 20 and a maximum of 50', () => {
+    const store = createSqliteStore(databaseFile);
+    const base = {
+      sessionId: 'ses_bulk',
+      workspaceId: 'ws_bulk',
+      runId: 'run_1',
+      toolCallId: 'call_1',
+      toolName: 'fs_edit',
+      path: 'src/a.txt',
+      action: 'edit' as const,
+      beforeText: 'old\n',
+      afterText: 'new\n',
+      beforeHash: 'hash-old',
+      afterHash: 'hash-new',
+      additions: 1,
+      deletions: 1,
+      status: 'applied' as const,
+      revertsChangeId: null,
+      revertedAt: null,
+    };
+    for (let index = 1; index <= 60; index += 1) {
+      const seconds = String(index).padStart(2, '0');
+      store.insertChange({
+        ...base,
+        id: `chg_${seconds}`,
+        createdAt: `2026-01-01T00:00:${seconds}.000Z`,
+      });
+    }
+
+    const defaultPage = store.listWorkspaceChanges('ws_bulk');
+    expect(defaultPage.changes).toHaveLength(20);
+    expect(defaultPage.changes[0]?.id).toBe('chg_60');
+    expect(defaultPage.changes[19]?.id).toBe('chg_41');
+    expect(defaultPage.nextCursor).toBe('chg_41');
+    const defaultNext = store.listWorkspaceChanges('ws_bulk', {
+      before: defaultPage.nextCursor ?? '',
+    });
+    expect(defaultNext.changes).toHaveLength(20);
+    expect(defaultNext.changes[0]?.id).toBe('chg_40');
+    expect(defaultNext.changes[19]?.id).toBe('chg_21');
+    expect(defaultNext.nextCursor).toBe('chg_21');
+
+    const sessionDefault = store.listSessionChanges('ses_bulk');
+    expect(sessionDefault.changes).toHaveLength(20);
+    expect(sessionDefault.nextCursor).toBe('chg_41');
+
+    const maxPage = store.listWorkspaceChanges('ws_bulk', { limit: 50 });
+    expect(maxPage.changes).toHaveLength(50);
+    expect(maxPage.changes[0]?.id).toBe('chg_60');
+    expect(maxPage.changes[49]?.id).toBe('chg_11');
+    expect(maxPage.nextCursor).toBe('chg_11');
+    const clamped = store.listWorkspaceChanges('ws_bulk', { limit: 51 });
+    expect(clamped.changes.map((change) => change.id)).toEqual(
+      maxPage.changes.map((change) => change.id),
+    );
+    expect(clamped.nextCursor).toBe('chg_11');
+    const clampedHigh = store.listSessionChanges('ses_bulk', { limit: 1000 });
+    expect(clampedHigh.changes).toHaveLength(50);
+    expect(clampedHigh.nextCursor).toBe('chg_11');
+
+    for (const limit of [0, -1, 1.5, Number.NaN, '10' as unknown as number]) {
+      expect(() => store.listWorkspaceChanges('ws_bulk', { limit })).toThrow(
+        'Change list limit must be a positive integer',
+      );
+    }
+    store.close();
+  });
+
   it('keeps change rows after a restart and keeps old rows through migration 5', () => {
     const legacy = openDatabase(databaseFile);
     applyMigrations(
