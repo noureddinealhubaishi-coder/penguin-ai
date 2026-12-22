@@ -32,9 +32,9 @@ export interface ChangeRecord {
 }
 
 /** Default page size of a change list when the caller sets no limit. */
-export const DEFAULT_CHANGE_LIST_LIMIT = 50;
+export const DEFAULT_CHANGE_LIST_LIMIT = 20;
 /** Largest page size a change list accepts. */
-export const MAX_CHANGE_LIST_LIMIT = 200;
+export const MAX_CHANGE_LIST_LIMIT = 50;
 
 /**
  * Cursor query for a change list. `before` is the id of the last change of the previous page;

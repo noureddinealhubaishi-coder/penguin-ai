@@ -1,9 +1,11 @@
-import type {
-  ChangeListQuery,
-  ChangePage,
-  ChangeRecord,
-  ChangeStore,
-  WorkspaceId,
+import {
+  DEFAULT_CHANGE_LIST_LIMIT,
+  MAX_CHANGE_LIST_LIMIT,
+  type ChangeListQuery,
+  type ChangePage,
+  type ChangeRecord,
+  type ChangeStore,
+  type WorkspaceId,
 } from '@penguin/core';
 import { describe, expect, it } from 'vitest';
 import {
@@ -17,7 +19,7 @@ function createFakeStore(): ChangeStore {
   const changes = new Map<string, ChangeRecord>();
 
   function page(rows: ChangeRecord[], query: ChangeListQuery | undefined): ChangePage {
-    const limit = query?.limit ?? 50;
+    const limit = query?.limit ?? DEFAULT_CHANGE_LIST_LIMIT;
     const filtered = rows
       .filter((row) => {
         if (query?.before === undefined) {
@@ -208,6 +210,119 @@ describe('change service', () => {
     expect(() => service.record({ ...input, path: '   ' })).toThrow(ChangeServiceError);
     expect(() => service.record({ ...input, additions: -1 })).toThrow(ChangeServiceError);
     expect(() => service.listWorkspace('ws_1', { limit: 0 })).toThrow(ChangeServiceError);
+  });
+
+  it('uses a default limit of 20 when the caller sets no limit', () => {
+    const store = createFakeStore();
+    const service = createChangeService({ store });
+    const base = {
+      sessionId: 'ses_1',
+      workspaceId: 'ws_1',
+      runId: 'run_1',
+      toolCallId: 'call_1',
+      toolName: 'fs_edit',
+      path: 'src/a.txt',
+      action: 'edit' as const,
+      beforeText: 'old\n',
+      afterText: 'new\n',
+      beforeHash: 'hash-old',
+      afterHash: 'hash-new',
+      additions: 1,
+      deletions: 1,
+      status: 'applied' as const,
+      revertsChangeId: null,
+      revertedAt: null,
+    };
+    for (let index = 1; index <= 25; index += 1) {
+      const seconds = String(index).padStart(2, '0');
+      store.insertChange({
+        ...base,
+        id: `chg_${seconds}`,
+        createdAt: `2026-12-22T00:00:${seconds}.000Z`,
+      });
+    }
+
+    expect(DEFAULT_CHANGE_LIST_LIMIT).toBe(20);
+    const first = service.listWorkspace('ws_1');
+    expect(first.changes).toHaveLength(20);
+    expect(first.changes[0]?.id).toBe('chg_25');
+    expect(first.changes[19]?.id).toBe('chg_06');
+    expect(first.nextCursor).toBe('chg_06');
+    const second = service.listWorkspace('ws_1', { before: first.nextCursor ?? '' });
+    expect(second.changes.map((change) => change.id)).toEqual([
+      'chg_05',
+      'chg_04',
+      'chg_03',
+      'chg_02',
+      'chg_01',
+    ]);
+    expect(second.nextCursor).toBeNull();
+  });
+
+  it('accepts a limit of 50 and rejects a limit above the maximum', () => {
+    const store = createFakeStore();
+    const service = createChangeService({ store });
+    const base = {
+      sessionId: 'ses_1',
+      workspaceId: 'ws_1',
+      runId: 'run_1',
+      toolCallId: 'call_1',
+      toolName: 'fs_edit',
+      path: 'src/a.txt',
+      action: 'edit' as const,
+      beforeText: 'old\n',
+      afterText: 'new\n',
+      beforeHash: 'hash-old',
+      afterHash: 'hash-new',
+      additions: 1,
+      deletions: 1,
+      status: 'applied' as const,
+      revertsChangeId: null,
+      revertedAt: null,
+    };
+    for (let index = 1; index <= 60; index += 1) {
+      const seconds = String(index).padStart(2, '0');
+      store.insertChange({
+        ...base,
+        id: `chg_${seconds}`,
+        createdAt: `2026-12-22T00:00:${seconds}.000Z`,
+      });
+    }
+
+    expect(MAX_CHANGE_LIST_LIMIT).toBe(50);
+    const page = service.listWorkspace('ws_1', { limit: 50 });
+    expect(page.changes).toHaveLength(50);
+    expect(page.changes[0]?.id).toBe('chg_60');
+    expect(page.changes[49]?.id).toBe('chg_11');
+    expect(page.nextCursor).toBe('chg_11');
+    const rest = service.listWorkspace('ws_1', { limit: 50, before: page.nextCursor ?? '' });
+    expect(rest.changes.map((change) => change.id)).toEqual([
+      'chg_10',
+      'chg_09',
+      'chg_08',
+      'chg_07',
+      'chg_06',
+      'chg_05',
+      'chg_04',
+      'chg_03',
+      'chg_02',
+      'chg_01',
+    ]);
+    expect(rest.nextCursor).toBeNull();
+    expect(() => service.listWorkspace('ws_1', { limit: 51 })).toThrow(ChangeServiceError);
+    expect(() => service.listWorkspace('ws_1', { limit: 51 })).toThrow(/between 1 and 50/);
+  });
+
+  it('rejects zero, negative, non-integer and non-numeric limits', () => {
+    const store = createFakeStore();
+    const service = createChangeService({ store });
+
+    for (const limit of [0, -1, -50, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => service.listWorkspace('ws_1', { limit })).toThrow(ChangeServiceError);
+      expect(() => service.listSession('ses_1', { limit })).toThrow(ChangeServiceError);
+    }
+    const textLimit = '10' as unknown as number;
+    expect(() => service.listWorkspace('ws_1', { limit: textLimit })).toThrow(ChangeServiceError);
   });
 });
 
