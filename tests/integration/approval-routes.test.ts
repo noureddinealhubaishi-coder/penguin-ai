@@ -475,12 +475,13 @@ describe('approval gate in a real run', () => {
       'fs_list',
       'fs_read',
       'fs_search',
+      'fs_create',
+      'fs_edit',
+      'fs_delete',
     ]);
-    for (const forbidden of ['fs_create', 'fs_edit', 'fs_delete', 'cmd_run']) {
-      expect((requests[0]?.tools ?? []).map((tool) => tool.function?.name)).not.toContain(
-        forbidden,
-      );
-    }
+    expect((requests[0]?.tools ?? []).map((tool) => tool.function?.name)).not.toContain(
+      'cmd_run',
+    );
   });
 
   it('keeps the block and leaks nothing when the owner denies the request', async () => {
@@ -807,10 +808,15 @@ describe('approval gate in a real run', () => {
     const bound = await postRun(SESSION_ID, 'Bound question');
     expect(bound.status).toBe(200);
     const offered = (boundRequests[0]?.tools ?? []).map((tool) => tool.function?.name);
-    expect(offered).toEqual(['fs_list', 'fs_read', 'fs_search']);
-    for (const forbidden of ['fs_create', 'fs_edit', 'fs_delete', 'cmd_run']) {
-      expect(offered).not.toContain(forbidden);
-    }
+    expect(offered).toEqual([
+      'fs_list',
+      'fs_read',
+      'fs_search',
+      'fs_create',
+      'fs_edit',
+      'fs_delete',
+    ]);
+    expect(offered).not.toContain('cmd_run');
     for (const url of [
       '/workspaces/ws_1/changes',
       '/workspaces/ws_1/files',
