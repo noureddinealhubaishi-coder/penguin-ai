@@ -1,0 +1,22 @@
+name: SPIKE - Windows NTFS FlushFileBuffers (temporary)
+
+on:
+  push:
+    branches:
+      - spike/windows-ntfs-flush
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: windows-2022 NTFS directory flush probe
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run probe
+        shell: powershell
+        run: .\spikes\windows-ntfs-flush\check.ps1
