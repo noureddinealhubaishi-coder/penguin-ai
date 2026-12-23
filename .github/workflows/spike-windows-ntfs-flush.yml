@@ -17,6 +17,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: spike/windows-ntfs-flush
+          fetch-depth: 1
       - name: Run probe
         shell: powershell
         run: .\spikes\windows-ntfs-flush\check.ps1
