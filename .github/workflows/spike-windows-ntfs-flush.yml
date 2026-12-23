@@ -15,11 +15,11 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: spike/windows-ntfs-flush
-          fetch-depth: 1
       - name: Run probe
         shell: powershell
-        run: .\spikes\windows-ntfs-flush\check.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://raw.githubusercontent.com/noureddinealhubaishi-coder/penguin-ai/spike/windows-ntfs-flush/spikes/windows-ntfs-flush/check.ps1'
+          $out = Join-Path $env:RUNNER_TEMP 'spike-check.ps1'
+          Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+          & $out
