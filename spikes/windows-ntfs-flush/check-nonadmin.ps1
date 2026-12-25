@@ -261,18 +261,18 @@ try {
     $summary.cleanup = $cleanup
 }
 
-$child = $summary.childResult
+$childRes = $summary.childResult
 $passed = $false
-if ($null -ne $child) {
+if ($null -ne $childRes) {
     $passed = [bool](
         ($summary.volumeIsNtfs -eq $true) -and
         ($summary.userInAdministratorsGroup -eq $false) -and
-        ($child.isAdmin -eq $false) -and
-        ($child.adminSidInToken -eq $false) -and
-        ($child.tokenElevated -eq 0) -and
-        ($child.volume.fileSystem -eq 'NTFS') -and
-        ($child.dirHandle.openOk -eq $true) -and
-        ($child.dirFlush.ok -eq $true) -and
+        ($childRes.isAdmin -eq $false) -and
+        ($childRes.adminSidInToken -eq $false) -and
+        ($childRes.tokenElevated -eq 0) -and
+        ($childRes.volume.fileSystem -eq 'NTFS') -and
+        ($childRes.dirHandle.openOk -eq $true) -and
+        ($childRes.dirFlush.ok -eq $true) -and
         ($summary.cleanup.testDirRemoved -eq $true) -and
         ($summary.cleanup.userRemoved -eq $true)
     )
