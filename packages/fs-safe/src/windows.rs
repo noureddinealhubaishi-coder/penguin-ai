@@ -980,7 +980,16 @@ pub fn write_recovery_file(
             "The recovery store reached its 64 MiB limit",
         ));
     }
-    let file = create_file_relative(dir.0, name)?;
+    let file = match create_file_relative(dir.0, name) {
+        Ok(handle) => handle,
+        Err(error) if error.code == "file.exists" => {
+            return Err(SafeError::new(
+                "recovery.exists",
+                "The recovery file already exists",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let outcome = (|| -> SafeResult<FileInfo> {
         write_bytes(file.0, data)?;
         flush_file(file.0)?;
