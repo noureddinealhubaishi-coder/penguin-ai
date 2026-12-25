@@ -1,0 +1,24 @@
+[package]
+name = "fs_safe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[build-dependencies]
+napi-build = "2"
+
+[dependencies]
+napi = { version = "2", default-features = false, features = ["napi6"] }
+napi-derive = "2"
+sha2 = "0.10"
+hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+ntapi = "0.4"
+winapi = { version = "0.3", features = ["ntdef", "winnt", "winerror", "winbase", "fileapi", "handleapi", "minwinbase", "ntstatus", "errhandlingapi", "processthreadsapi"] }

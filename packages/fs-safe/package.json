@@ -1,0 +1,14 @@
+{
+  "name": "@penguin/fs-safe",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native Rust safe-filesystem base for workspace paths, recovery locks and durable recovery files.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}
