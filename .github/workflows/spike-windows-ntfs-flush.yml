@@ -23,3 +23,17 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'spike-check.ps1'
           Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
           & $out
+
+  nonadmin:
+    name: windows-2022 non-admin NTFS directory flush probe
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Run non-admin probe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://raw.githubusercontent.com/noureddinealhubaishi-coder/penguin-ai/spike/windows-ntfs-flush/spikes/windows-ntfs-flush/check-nonadmin.ps1'
+          $out = Join-Path $env:RUNNER_TEMP 'spike-check-nonadmin.ps1'
+          Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+          & $out
