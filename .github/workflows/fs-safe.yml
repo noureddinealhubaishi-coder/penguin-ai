@@ -1,0 +1,126 @@
+name: fs-safe native
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fs-safe-linux:
+    name: fs-safe native (Linux, real POSIX files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$PWD"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}" || git fetch -q --depth=1 origin "${GITHUB_REF}"
+          git checkout -q --detach FETCH_HEAD
+          git log --oneline -1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: packages/fs-safe
+
+      - name: Build native module
+        working-directory: packages/fs-safe
+        run: node scripts/build-native.mjs
+
+      - name: Run native tests
+        working-directory: packages/fs-safe
+        run: node --test tests/fs-safe.test.mjs
+
+  fs-safe-windows:
+    name: fs-safe native (Windows 2022, real NTFS)
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$PWD"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}" || git fetch -q --depth=1 origin "${GITHUB_REF}"
+          git checkout -q --detach FETCH_HEAD
+          git log --oneline -1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: packages/fs-safe
+
+      - name: Build native module
+        working-directory: packages/fs-safe
+        run: node scripts/build-native.mjs
+
+      - name: Run native tests on real NTFS
+        working-directory: packages/fs-safe
+        run: node --test tests/fs-safe.test.mjs
+
+  fs-safe-macos:
+    name: fs-safe native (macOS, best effort)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$PWD"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}" || git fetch -q --depth=1 origin "${GITHUB_REF}"
+          git checkout -q --detach FETCH_HEAD
+          git log --oneline -1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: packages/fs-safe
+
+      - name: Build native module
+        working-directory: packages/fs-safe
+        run: node scripts/build-native.mjs
+
+      - name: Run native tests
+        working-directory: packages/fs-safe
+        run: node --test tests/fs-safe.test.mjs

@@ -14,3 +14,6 @@ apps/desktop/src-tauri/gen/schemas/
 .DS_Store
 Thumbs.db
 *.log
+
+packages/fs-safe/target/
+packages/fs-safe/fs_safe.node
