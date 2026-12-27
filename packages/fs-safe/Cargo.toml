@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Test-only failure injection hooks. Normal builds do not enable this feature.
+test-hooks = []
+
 [build-dependencies]
 napi-build = "2"
 

@@ -8,7 +8,11 @@ const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const targetDir = resolve(packageDir, process.env['CARGO_TARGET_DIR'] ?? 'target');
 const releaseDir = join(targetDir, 'release');
 
-execFileSync('cargo', ['build', '--release'], {
+const cargoArgs = ['build', '--release'];
+if (process.env['FS_SAFE_TEST_HOOKS'] === '1') {
+  cargoArgs.push('--features', 'test-hooks');
+}
+execFileSync('cargo', cargoArgs, {
   cwd: packageDir,
   stdio: 'inherit',
 });
