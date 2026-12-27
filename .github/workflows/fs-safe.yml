@@ -38,13 +38,15 @@ jobs:
         with:
           workspaces: packages/fs-safe
 
-      - name: Build native module
+      - name: Build native module (with test-only failure hooks)
         working-directory: packages/fs-safe
+        env:
+          FS_SAFE_TEST_HOOKS: '1'
         run: node scripts/build-native.mjs
 
       - name: Run native tests
         working-directory: packages/fs-safe
-        run: node --test tests/fs-safe.test.mjs
+        run: node --test tests/*.test.mjs
 
   fs-safe-windows:
     name: fs-safe native (Windows 2022, real NTFS)
@@ -79,13 +81,15 @@ jobs:
         with:
           workspaces: packages/fs-safe
 
-      - name: Build native module
+      - name: Build native module (with test-only failure hooks)
         working-directory: packages/fs-safe
+        env:
+          FS_SAFE_TEST_HOOKS: '1'
         run: node scripts/build-native.mjs
 
       - name: Run native tests on real NTFS
         working-directory: packages/fs-safe
-        run: node --test tests/fs-safe.test.mjs
+        run: node --test tests/*.test.mjs
 
   fs-safe-macos:
     name: fs-safe native (macOS, best effort)
@@ -117,10 +121,12 @@ jobs:
         with:
           workspaces: packages/fs-safe
 
-      - name: Build native module
+      - name: Build native module (with test-only failure hooks)
         working-directory: packages/fs-safe
+        env:
+          FS_SAFE_TEST_HOOKS: '1'
         run: node scripts/build-native.mjs
 
       - name: Run native tests
         working-directory: packages/fs-safe
-        run: node --test tests/fs-safe.test.mjs
+        run: node --test tests/*.test.mjs

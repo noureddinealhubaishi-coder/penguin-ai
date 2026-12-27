@@ -2,6 +2,7 @@
 extern crate napi_derive;
 
 mod error;
+mod hooks;
 mod model;
 mod path;
 
@@ -43,11 +44,7 @@ pub fn probe(root: String, recovery_dir: String) -> napi::Result<Capability> {
 }
 
 #[napi]
-pub fn read_file(
-    root: String,
-    relative_path: String,
-    max_bytes: Option<u32>,
-) -> napi::Result<FileInfo> {
+pub fn read_file(root: String, relative_path: String, max_bytes: Option<u32>) -> napi::Result<FileInfo> {
     let limit = max_bytes.unwrap_or(256 * 1024) as usize;
     platform::read_file(&root, &relative_path, limit).map_err(SafeError::into_napi)
 }
@@ -80,11 +77,7 @@ pub fn edit_file(
 }
 
 #[napi]
-pub fn delete_file(
-    root: String,
-    relative_path: String,
-    expected_hash: String,
-) -> napi::Result<bool> {
+pub fn delete_file(root: String, relative_path: String, expected_hash: String) -> napi::Result<bool> {
     platform::delete_file(&root, &relative_path, &expected_hash).map_err(SafeError::into_napi)
 }
 
@@ -113,6 +106,7 @@ pub fn write_recovery_file(
 /// Writes the snapshot, prepared and attempting recovery files in that order, each durably
 /// flushed, and only then invokes the JavaScript callback. A failure at any step returns
 /// before the callback is called, so no workspace write can run without durable attempting.
+/// A stage that already succeeded stays on disk and is named in a `recovery.partial` error.
 #[napi]
 pub fn after_durable_attempting(
     recovery_dir: String,
@@ -124,27 +118,61 @@ pub fn after_durable_attempting(
 ) -> napi::Result<()> {
     let prefix = change_id.as_str();
     path::validate_change_id(prefix).map_err(SafeError::into_napi)?;
-    platform::write_recovery_file(
+    let mut completed: Vec<&str> = Vec::new();
+
+    match platform::write_recovery_stage(
         &recovery_dir,
         &format!("{prefix}.snapshot"),
         snapshot.as_ref(),
         0o600,
-    )
-    .map_err(SafeError::into_napi)?;
-    platform::write_recovery_file(
+    ) {
+        Ok(_) => completed.push("snapshot"),
+        Err(stage) => return Err(stage.error.into_napi()),
+    }
+
+    match platform::write_recovery_stage(
         &recovery_dir,
         &format!("{prefix}.prepared"),
         prepared.as_ref(),
         0o600,
-    )
-    .map_err(SafeError::into_napi)?;
-    platform::write_recovery_file(
+    ) {
+        Ok(_) => completed.push("prepared"),
+        Err(stage) => {
+            return Err(SafeError::new(
+                "recovery.partial",
+                format!(
+                    "Recovery is partial: durable stages [{}]; prepared failed with {}",
+                    completed.join(", "),
+                    stage.error.code
+                ),
+            )
+            .into_napi());
+        }
+    }
+
+    match platform::write_recovery_stage(
         &recovery_dir,
         &format!("{prefix}.attempting"),
         attempting.as_ref(),
         0o600,
-    )
-    .map_err(SafeError::into_napi)?;
+    ) {
+        Ok(_) => completed.push("attempting"),
+        Err(stage) => {
+            if stage.file_flush {
+                return Err(stage.error.into_napi());
+            }
+            return Err(SafeError::new(
+                "recovery.partial",
+                format!(
+                    "Recovery is partial: durable stages [{}]; attempting failed with {}",
+                    completed.join(", "),
+                    stage.error.code
+                ),
+            )
+            .into_napi());
+        }
+    }
+
     callback.call_without_args(None)?;
     Ok(())
 }
@@ -157,4 +185,23 @@ pub fn recovery_usage(recovery_dir: String) -> napi::Result<RecoveryUsage> {
 #[napi]
 pub fn recovery_cap_bytes() -> i64 {
     64 * 1024 * 1024
+}
+
+/// Test-only unit hook for P18/P19: validates the Windows path rules with an injected drive
+/// type (null means the lookup failed). It is compiled only with the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
+#[napi]
+pub fn test_validate_windows_local_abs_dir(
+    path: String,
+    role: String,
+    drive_type: Option<i32>,
+) -> napi::Result<()> {
+    let dir_role = match role.as_str() {
+        "workspace" | "root" => path::DirRole::WorkspaceRoot,
+        "recovery" => path::DirRole::RecoveryDir,
+        _ => return Err(SafeError::new("path.invalid", "Unknown directory role").into_napi()),
+    };
+    let injected = drive_type.map(|value| value as u32);
+    path::validate_windows_local_abs_dir_with_drive_type(&path, dir_role, |_| injected)
+        .map_err(SafeError::into_napi)
 }
