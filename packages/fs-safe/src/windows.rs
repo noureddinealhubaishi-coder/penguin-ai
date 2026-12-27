@@ -1,6 +1,10 @@
-use crate::error::{SafeError, SafeResult};
+use crate::error::{attach_cleanup, CleanupStatus, SafeError, SafeResult};
+use crate::hooks;
 use crate::model::{Capability, FileInfo, RecoveryUsage};
-use crate::path::{validate_change_id, validate_recovery_name, validate_relative_path};
+use crate::path::{
+    check_windows_drive_type, validate_change_id, validate_recovery_name, validate_relative_path,
+    validate_windows_local_abs_dir, validate_windows_local_abs_dir_text, DirRole,
+};
 use ntapi::ntioapi::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
     FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
@@ -26,9 +30,9 @@ use winapi::shared::ntstatus::{
 };
 use winapi::um::errhandlingapi::GetLastError;
 use winapi::um::fileapi::{
-    CreateDirectoryW, CreateFileW, FlushFileBuffers, GetFileType, LockFileEx, ReadFile,
-    SetFileInformationByHandle, SetFilePointerEx, UnlockFileEx, WriteFile, FILE_BASIC_INFO,
-    FILE_DISPOSITION_INFO, FILE_ID_INFO, FILE_STANDARD_INFO, OPEN_EXISTING,
+    CreateDirectoryW, CreateFileW, FlushFileBuffers, GetDriveTypeW, GetFileType, LockFileEx,
+    ReadFile, SetFileInformationByHandle, SetFilePointerEx, UnlockFileEx, WriteFile,
+    FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_ID_INFO, FILE_STANDARD_INFO, OPEN_EXISTING,
 };
 use winapi::um::handleapi::{CloseHandle, DuplicateHandle, INVALID_HANDLE_VALUE};
 use winapi::um::minwinbase::{
@@ -70,6 +74,18 @@ impl Drop for RecoveryGateInner {
 
 struct OwnedHandle(HANDLE);
 
+impl OwnedHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn close_checked(mut self) -> bool {
+        let handle = self.0;
+        self.0 = INVALID_HANDLE_VALUE;
+        unsafe { CloseHandle(handle) != 0 }
+    }
+}
+
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
@@ -92,6 +108,11 @@ struct Meta {
     mtime: i64,
 }
 
+pub struct StageError {
+    pub error: SafeError,
+    pub file_flush: bool,
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -107,7 +128,7 @@ fn wide_units(value: &str) -> Vec<u16> {
 }
 
 fn injected_flush_failure() -> bool {
-    std::env::var_os("PENGUIN_FS_SAFE_TEST_FAIL_DIRECTORY_FLUSH").is_some()
+    hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_DIRECTORY_FLUSH")
 }
 
 fn map_status(status: NTSTATUS, context: &'static str) -> SafeError {
@@ -270,16 +291,12 @@ fn root_access(write: bool) -> DWORD {
     }
 }
 
-fn open_abs_dir(path: &str, write: bool) -> SafeResult<OwnedHandle> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(SafeError::new("workspace.root_invalid", "Path is invalid"));
-    }
-    if !path.starts_with("\\\\?\\") && path.starts_with("\\\\") {
-        return Err(SafeError::new("path.unc", "UNC paths are not allowed"));
-    }
-    if !(path.as_bytes().get(1) == Some(&b':') || path.starts_with("\\\\?\\")) {
-        return Err(SafeError::new("workspace.root_invalid", "Path must be absolute"));
-    }
+fn open_abs_dir(path: &str, role: DirRole, write: bool) -> SafeResult<OwnedHandle> {
+    // All textual rules run before any OS call. Only then is the drive type probed.
+    let drive_root = validate_windows_local_abs_dir_text(path, role)?;
+    let drive_wide = wide_null(&drive_root);
+    let drive_type = unsafe { GetDriveTypeW(drive_wide.as_ptr()) };
+    check_windows_drive_type(&drive_root, role, Some(drive_type))?;
     let wide = wide_null(path);
     let handle = unsafe {
         CreateFileW(
@@ -293,11 +310,26 @@ fn open_abs_dir(path: &str, write: bool) -> SafeResult<OwnedHandle> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(win32_error("workspace.root_invalid", "The directory could not be opened"));
+        let default_code = match role {
+            DirRole::WorkspaceRoot => "workspace.root_invalid",
+            DirRole::RecoveryDir => "recovery.invalid_dir",
+        };
+        return Err(win32_error(default_code, "The directory could not be opened"));
     }
     let owned = OwnedHandle(handle);
-    ensure_directory(owned.0)?;
-    Ok(owned)
+    match ensure_directory(owned.0) {
+        Ok(()) => Ok(owned),
+        Err(error) => {
+            if role == DirRole::RecoveryDir && error.code == "workspace.root_invalid" {
+                Err(SafeError::new(
+                    "recovery.invalid_dir",
+                    "Recovery directory is not a real directory",
+                ))
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 fn nt_open_relative(
@@ -410,7 +442,7 @@ fn create_file_relative(parent: HANDLE, name: &str) -> SafeResult<OwnedHandle> {
 }
 
 fn open_root(root: &str, write: bool) -> SafeResult<OwnedHandle> {
-    open_abs_dir(root, write).map_err(|error| {
+    open_abs_dir(root, DirRole::WorkspaceRoot, write).map_err(|error| {
         if error.code == "workspace.root_invalid" && error.message.contains("directory") {
             SafeError::new("workspace.root_invalid", "Workspace root is not a real directory")
         } else {
@@ -439,9 +471,9 @@ fn duplicate_handle(handle: HANDLE) -> SafeResult<OwnedHandle> {
 }
 
 fn open_dir_beneath(root: &OwnedHandle, parents: &[String], write: bool) -> SafeResult<OwnedHandle> {
-    let mut current = duplicate_handle(root.0)?;
+    let mut current = duplicate_handle(root.raw())?;
     for segment in parents {
-        let next = open_child_dir(current.0, segment, write)?;
+        let next = open_child_dir(current.raw(), segment, write)?;
         current = next;
     }
     Ok(current)
@@ -462,6 +494,28 @@ fn flush_directory(handle: HANDLE) -> SafeResult<()> {
         let code = unsafe { GetLastError() };
         let mapped = if code == 1 || code == 50 { "flush.unsupported" } else { "flush.failed" };
         return Err(SafeError::new(mapped, "The directory could not be flushed"));
+    }
+    Ok(())
+}
+
+fn flush_parent_directory(handle: HANDLE) -> SafeResult<()> {
+    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_PARENT_FLUSH") {
+        return Err(SafeError::new(
+            "flush.failed",
+            "Parent directory flush failed (injected)",
+        ));
+    }
+    if unsafe { FlushFileBuffers(handle) } == 0 {
+        let code = unsafe { GetLastError() };
+        let mapped = if code == 1 || code == 50 {
+            "flush.unsupported"
+        } else {
+            "flush.failed"
+        };
+        return Err(SafeError::new(
+            mapped,
+            format!("The parent directory could not be flushed (win32 {})", code),
+        ));
     }
     Ok(())
 }
@@ -548,9 +602,7 @@ fn raw_info(handle: HANDLE, limit: usize, with_content: bool) -> SafeResult<File
     }
     let bytes = read_bytes(handle, limit)?;
     let after = meta_of(handle)?;
-    if before.id != after.id
-        || before.size != after.size
-        || before.mtime != after.mtime
+    if before.id != after.id || before.size != after.size || before.mtime != after.mtime
         || after.size != bytes.len() as u64
     {
         return Err(SafeError::new("file.unstable", "The file changed while it was being read"));
@@ -634,26 +686,271 @@ fn rename_relative(
     Ok(())
 }
 
-fn open_recovery_dir(path: &str) -> SafeResult<OwnedHandle> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(SafeError::new("recovery.invalid_dir", "Recovery directory is invalid"));
+/// Windows cleanup guard: on every exit path it disposes then closes the owned handle, but
+/// only when the name still has the same file_id as the handle. If the identity changed it
+/// leaves the file alone and reports `SkippedChanged`.
+struct CleanupGuard {
+    parent: HANDLE,
+    name: String,
+    handle: Option<OwnedHandle>,
+    identity: Option<String>,
+    armed: bool,
+}
+
+impl CleanupGuard {
+    fn new(parent: HANDLE, name: &str, handle: OwnedHandle) -> Self {
+        Self {
+            parent,
+            name: name.to_owned(),
+            handle: Some(handle),
+            identity: None,
+            armed: true,
+        }
     }
-    if !(path.as_bytes().get(1) == Some(&b':') || path.starts_with("\\\\?\\")) {
-        return Err(SafeError::new("recovery.invalid_dir", "Recovery directory must be absolute"));
+
+    fn raw(&self) -> HANDLE {
+        self.handle
+            .as_ref()
+            .map(|owned| owned.raw())
+            .unwrap_or(INVALID_HANDLE_VALUE)
     }
-    match open_abs_dir(path, true) {
-        Ok(handle) => Ok(handle),
-        Err(error) if error.code == "workspace.root_invalid" || error.code == "file.not_found" => {
-            let wide = wide_null(path);
-            let created = unsafe { CreateDirectoryW(wide.as_ptr(), null_mut()) };
-            if created == 0 {
-                let last = unsafe { GetLastError() };
-                if last != 183 {
-                    return Err(SafeError::new("recovery.dir_failed", "Recovery directory could not be created"));
+
+    fn adopt(&mut self) -> SafeResult<()> {
+        let handle = self.raw();
+        self.identity = Some(file_id(handle)?);
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> CleanupStatus {
+        if !self.armed {
+            return CleanupStatus::Ok;
+        }
+        self.armed = false;
+        let owned = match self.handle.take() {
+            Some(owned) => owned,
+            None => return CleanupStatus::Ok,
+        };
+        let current = nt_open_relative(
+            self.parent,
+            &self.name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        );
+        let current = match current {
+            Ok(handle) => handle,
+            Err(error) if error.code == "file.not_found" => {
+                let closed = owned.close_checked();
+                return if closed {
+                    CleanupStatus::Ok
+                } else {
+                    CleanupStatus::Failed("CloseHandle failed".to_owned())
+                };
+            }
+            Err(error) => {
+                let _ = owned.close_checked();
+                return CleanupStatus::Failed(format!("identity open failed: {}", error.code));
+            }
+        };
+        let current_id = file_id(current.raw());
+        let close_current = current.close_checked();
+        let current_id = match current_id {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = owned.close_checked();
+                return CleanupStatus::Failed(format!("identity read failed: {}", error.code));
+            }
+        };
+        let identity_matches = self.identity.as_deref() == Some(current_id.as_str());
+        if !identity_matches {
+            let close_owned = owned.close_checked();
+            let mut status = CleanupStatus::SkippedChanged;
+            if !close_current {
+                status = CleanupStatus::Failed("CloseHandle failed".to_owned());
+            }
+            if !close_owned {
+                status = CleanupStatus::Failed("CloseHandle failed".to_owned());
+            }
+            return status;
+        }
+        if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP") {
+            let close_owned = owned.close_checked();
+            let mut status = CleanupStatus::Failed("dispose: injected cleanup failure".to_owned());
+            if !close_current || !close_owned {
+                status = status.merge(CleanupStatus::Failed("CloseHandle failed".to_owned()));
+            }
+            return status;
+        }
+        let disposed = dispose_handle(owned.raw());
+        let dispose_error = if disposed {
+            None
+        } else {
+            Some(unsafe { GetLastError() })
+        };
+        let close_owned = owned.close_checked();
+        let mut status = match dispose_error {
+            Some(code) => CleanupStatus::Failed(format!("dispose: win32 {}", code)),
+            None => CleanupStatus::Ok,
+        };
+        if !close_current || !close_owned {
+            status = status.merge(CleanupStatus::Failed("CloseHandle failed".to_owned()));
+        }
+        status
+    }
+
+    /// Releases an armed guard after a successful commit: close without dispose.
+    fn close_and_disarm(&mut self) -> CleanupStatus {
+        if !self.armed {
+            return CleanupStatus::Ok;
+        }
+        self.armed = false;
+        match self.handle.take() {
+            Some(owned) => {
+                if owned.close_checked() {
+                    CleanupStatus::Ok
+                } else {
+                    CleanupStatus::Failed("CloseHandle failed".to_owned())
                 }
             }
-            open_abs_dir(path, true)
-                .map_err(|_| SafeError::new("recovery.invalid_dir", "Recovery directory is invalid"))
+            None => CleanupStatus::Ok,
+        }
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+        // Ensure the handle is always closed even if cleanup took an early path without it.
+        if let Some(owned) = self.handle.take() {
+            let _ = owned.close_checked();
+        }
+    }
+}
+
+fn fail_cleanup_windows(guard: &mut CleanupGuard, error: SafeError) -> SafeError {
+    let status = guard.cleanup();
+    attach_cleanup(status, error)
+}
+
+fn stage_cleanup_windows(
+    guard: &mut CleanupGuard,
+    error: SafeError,
+    file_flush: bool,
+) -> StageError {
+    let status = guard.cleanup();
+    StageError {
+        error: attach_cleanup(status, error),
+        file_flush,
+    }
+}
+
+fn parent_dir_path(path: &str) -> Option<String> {
+    let idx = path.rfind('\\')?;
+    if idx < 2 {
+        return None;
+    }
+    let parent = &path[..idx];
+    if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+        Some(format!("{}:\\", &parent[..1]))
+    } else {
+        Some(parent.to_owned())
+    }
+}
+
+fn open_parent_dir(path: &str) -> SafeResult<OwnedHandle> {
+    let parent = parent_dir_path(path).ok_or_else(|| {
+        SafeError::new(
+            "recovery.dir_failed",
+            "Recovery directory has no valid parent directory",
+        )
+    })?;
+    let wide = wide_null(&parent);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            root_access(true),
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(SafeError::new(
+            "recovery.dir_failed",
+            "Parent of the recovery directory is missing or invalid",
+        ));
+    }
+    let owned = OwnedHandle(handle);
+    ensure_directory(owned.raw()).map_err(|_| {
+        SafeError::new(
+            "recovery.dir_failed",
+            "Parent of the recovery directory is not a real directory",
+        )
+    })?;
+    Ok(owned)
+}
+
+fn open_recovery_dir(path: &str) -> SafeResult<OwnedHandle> {
+    validate_windows_local_abs_dir(path, DirRole::RecoveryDir)?;
+    match open_abs_dir(path, DirRole::RecoveryDir, true) {
+        Ok(handle) => Ok(handle),
+        Err(error) if error.code == "file.not_found" => {
+            let wide = wide_null(path);
+            let created = unsafe { CreateDirectoryW(wide.as_ptr(), null_mut()) };
+            let mut created_by_us = false;
+            if created != 0 {
+                created_by_us = true;
+            } else {
+                let last = unsafe { GetLastError() };
+                if last != 183 {
+                    return Err(SafeError::new(
+                        "recovery.dir_failed",
+                        format!(
+                            "Recovery directory could not be created; its parent must already exist (win32 {})",
+                            last
+                        ),
+                    ));
+                }
+            }
+            let handle = open_abs_dir(path, DirRole::RecoveryDir, true).map_err(|_| {
+                SafeError::new("recovery.invalid_dir", "Recovery directory is invalid")
+            })?;
+            if created_by_us {
+                let parent = match open_parent_dir(path) {
+                    Ok(parent) => parent,
+                    Err(_) => {
+                        drop(handle);
+                        let removed = std::fs::remove_dir(path).is_ok();
+                        let error = SafeError::new(
+                            "recovery.dir_failed",
+                            "Parent of the recovery directory is missing or invalid",
+                        );
+                        if removed {
+                            return Err(error);
+                        }
+                        return Err(attach_cleanup(
+                            CleanupStatus::Failed("remove_dir failed".to_owned()),
+                            error,
+                        ));
+                    }
+                };
+                if let Err(error) = flush_parent_directory(parent.raw()) {
+                    drop(parent);
+                    drop(handle);
+                    if std::fs::remove_dir(path).is_ok() {
+                        return Err(error);
+                    }
+                    return Err(attach_cleanup(
+                        CleanupStatus::Failed("remove_dir failed".to_owned()),
+                        error,
+                    ));
+                }
+                drop(parent);
+            }
+            Ok(handle)
         }
         Err(error) => Err(error),
     }
@@ -678,10 +975,13 @@ fn scan_usage_dir(path: &str) -> SafeResult<(u64, u32)> {
 }
 
 pub fn probe(root: &str, recovery_dir: &str) -> SafeResult<Capability> {
+    // All textual checks for both directories run before any OS call.
+    validate_windows_local_abs_dir(root, DirRole::WorkspaceRoot)?;
+    validate_windows_local_abs_dir(recovery_dir, DirRole::RecoveryDir)?;
     let root_handle = open_root(root, true)?;
-    flush_directory(root_handle.0)?;
+    flush_directory(root_handle.raw())?;
     let recovery_handle = open_recovery_dir(recovery_dir)?;
-    flush_directory(recovery_handle.0)?;
+    flush_directory(recovery_handle.raw())?;
     Ok(Capability {
         platform: "win32".to_owned(),
         flush: true,
@@ -692,45 +992,61 @@ pub fn read_file(root: &str, relative: &str, limit: usize) -> SafeResult<FileInf
     let root_handle = open_root(root, false)?;
     let (parents, name) = split_path(relative)?;
     let parent = open_dir_beneath(&root_handle, &parents, false)?;
-    let file = open_file_relative(parent.0, &name, false, false)?;
-    raw_info(file.0, limit, true)
+    let file = open_file_relative(parent.raw(), &name, false, false)?;
+    raw_info(file.raw(), limit, true)
 }
 
 pub fn inspect_file(root: &str, relative: &str) -> SafeResult<FileInfo> {
     let root_handle = open_root(root, false)?;
     let (parents, name) = split_path(relative)?;
     let parent = open_dir_beneath(&root_handle, &parents, false)?;
-    let file = open_file_relative(parent.0, &name, false, false)?;
-    raw_info(file.0, 256 * 1024, false)
+    let file = open_file_relative(parent.raw(), &name, false, false)?;
+    raw_info(file.raw(), 256 * 1024, false)
 }
 
 pub fn create_file(root: &str, relative: &str, content: &[u8], _mode: u32) -> SafeResult<FileInfo> {
     let root_handle = open_root(root, true)?;
     let (parents, name) = split_path(relative)?;
     let parent = open_dir_beneath(&root_handle, &parents, true)?;
-    let file = create_file_relative(parent.0, &name)?;
+    let file = create_file_relative(parent.raw(), &name)?;
+    let mut guard = CleanupGuard::new(parent.raw(), &name, file);
+    if guard.adopt().is_err() {
+        return Err(fail_cleanup_windows(
+            &mut guard,
+            SafeError::new("file.unreadable", "The created file identity could not be read"),
+        ));
+    }
+    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_CREATE_AFTER_OPEN") {
+        return Err(fail_cleanup_windows(
+            &mut guard,
+            SafeError::new(
+                "file.write_failed",
+                "Injected failure after file creation",
+            ),
+        ));
+    }
+    let handle = guard.raw();
     let outcome = (|| -> SafeResult<FileInfo> {
-        write_bytes(file.0, content)?;
-        flush_file(file.0)?;
-        raw_info(file.0, 256 * 1024, false)
+        write_bytes(handle, content)?;
+        flush_file(handle)?;
+        raw_info(handle, 256 * 1024, false)
     })();
     let info = match outcome {
         Ok(info) => info,
-        Err(error) => {
-            dispose_handle(file.0);
-            drop(file);
-            return Err(error);
-        }
+        Err(error) => return Err(fail_cleanup_windows(&mut guard, error)),
     };
-    drop(file);
-    if let Err(error) = flush_directory(parent.0) {
-        if let Ok(cleanup) = open_file_relative(parent.0, &name, true, true) {
-            dispose_handle(cleanup.0);
-        }
-        return Err(error);
+    if let Err(error) = flush_directory(parent.raw()) {
+        return Err(fail_cleanup_windows(&mut guard, error));
     }
-    let verify = open_file_relative(parent.0, &name, false, false)?;
-    let checked = raw_info(verify.0, 256 * 1024, false)?;
+    let close_status = guard.close_and_disarm();
+    if !close_status.is_ok() {
+        return Err(attach_cleanup(
+            close_status,
+            SafeError::new("file.write_failed", "The created file could not be closed"),
+        ));
+    }
+    let verify = open_file_relative(parent.raw(), &name, false, false)?;
+    let checked = raw_info(verify.raw(), 256 * 1024, false)?;
     if checked.id != info.id || checked.hash != info.hash || checked.size != info.size {
         return Err(SafeError::new("file.verify_failed", "The created file did not verify"));
     }
@@ -746,9 +1062,9 @@ pub fn edit_file(
     let root_handle = open_root(root, true)?;
     let (parents, name) = split_path(relative)?;
     let parent = open_dir_beneath(&root_handle, &parents, true)?;
-    let first = open_file_relative(parent.0, &name, false, false)?;
-    let first_info = raw_info(first.0, 256 * 1024, false)?;
-    let first_meta = meta_of(first.0)?;
+    let first = open_file_relative(parent.raw(), &name, false, false)?;
+    let first_info = raw_info(first.raw(), 256 * 1024, false)?;
+    let first_meta = meta_of(first.raw())?;
     drop(first);
     if first_info.hash != expected_hash {
         return Err(SafeError::new(
@@ -757,38 +1073,48 @@ pub fn edit_file(
         ));
     }
     let temp_name_str = temp_name();
-    let temp = create_file_relative(parent.0, &temp_name_str)?;
+    let temp_handle = create_file_relative(parent.raw(), &temp_name_str)?;
+    let mut temp_guard = CleanupGuard::new(parent.raw(), &temp_name_str, temp_handle);
+    if temp_guard.adopt().is_err() {
+        return Err(fail_cleanup_windows(
+            &mut temp_guard,
+            SafeError::new("file.unreadable", "The temporary file identity could not be read"),
+        ));
+    }
+    let temp_h = temp_guard.raw();
     let temp_info = (|| -> SafeResult<FileInfo> {
-        write_bytes(temp.0, content)?;
-        flush_file(temp.0)?;
-        raw_info(temp.0, 256 * 1024, false)
+        write_bytes(temp_h, content)?;
+        flush_file(temp_h)?;
+        raw_info(temp_h, 256 * 1024, false)
     })();
     let temp_info = match temp_info {
         Ok(info) => info,
-        Err(error) => {
-            dispose_handle(temp.0);
-            drop(temp);
-            return Err(error);
-        }
+        Err(error) => return Err(fail_cleanup_windows(&mut temp_guard, error)),
     };
-    let temp_meta = meta_of(temp.0)?;
-    let check = match open_file_relative(parent.0, &name, false, false) {
+    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_TEMP_META") {
+        return Err(fail_cleanup_windows(
+            &mut temp_guard,
+            SafeError::new("file.unreadable", "Injected temporary metadata failure"),
+        ));
+    }
+    let temp_meta = match meta_of(temp_guard.raw()) {
+        Ok(meta) => meta,
+        Err(error) => return Err(fail_cleanup_windows(&mut temp_guard, error)),
+    };
+    let check = match open_file_relative(parent.raw(), &name, false, false) {
         Ok(handle) => handle,
-        Err(error) => {
-            dispose_handle(temp.0);
-            drop(temp);
-            return Err(error);
-        }
+        Err(error) => return Err(fail_cleanup_windows(&mut temp_guard, error)),
     };
-    let check_info = raw_info(check.0, 256 * 1024, false);
-    let check_meta = meta_of(check.0);
+    let check_info = raw_info(check.raw(), 256 * 1024, false);
+    let check_meta = meta_of(check.raw());
     drop(check);
     let (check_info, check_meta) = match (check_info, check_meta) {
         (Ok(info), Ok(meta)) => (info, meta),
         _ => {
-            dispose_handle(temp.0);
-            drop(temp);
-            return Err(SafeError::new("file.changed_conflict", "The file changed before commit"));
+            return Err(fail_cleanup_windows(
+                &mut temp_guard,
+                SafeError::new("file.changed_conflict", "The file changed before commit"),
+            ));
         }
     };
     if check_meta.id != first_meta.id
@@ -796,22 +1122,28 @@ pub fn edit_file(
         || check_meta.mtime != first_meta.mtime
         || check_info.hash != first_info.hash
     {
-        dispose_handle(temp.0);
-        drop(temp);
-        return Err(SafeError::new(
-            "file.changed_conflict",
-            "The file changed before the edit was committed",
+        return Err(fail_cleanup_windows(
+            &mut temp_guard,
+            SafeError::new(
+                "file.changed_conflict",
+                "The file changed before the edit was committed",
+            ),
         ));
     }
-    if let Err(error) = rename_relative(temp.0, parent.0, &name, true) {
-        dispose_handle(temp.0);
-        drop(temp);
-        return Err(error);
+    if let Err(error) = rename_relative(temp_guard.raw(), parent.raw(), &name, true) {
+        return Err(fail_cleanup_windows(&mut temp_guard, error));
     }
-    drop(temp);
-    flush_directory(parent.0)?;
-    let verify = open_file_relative(parent.0, &name, false, false)?;
-    let checked = raw_info(verify.0, 256 * 1024, false)?;
+    // Rename succeeded: the temp name now refers to the target, so disarm before any close.
+    let close_status = temp_guard.close_and_disarm();
+    if !close_status.is_ok() {
+        return Err(attach_cleanup(
+            close_status,
+            SafeError::new("file.write_failed", "The temporary file could not be closed"),
+        ));
+    }
+    flush_directory(parent.raw())?;
+    let verify = open_file_relative(parent.raw(), &name, false, false)?;
+    let checked = raw_info(verify.raw(), 256 * 1024, false)?;
     if checked.id != temp_meta.id
         || checked.id != temp_info.id
         || checked.hash != temp_info.hash
@@ -826,9 +1158,9 @@ pub fn delete_file(root: &str, relative: &str, expected_hash: &str) -> SafeResul
     let root_handle = open_root(root, true)?;
     let (parents, name) = split_path(relative)?;
     let parent = open_dir_beneath(&root_handle, &parents, true)?;
-    let first = open_file_relative(parent.0, &name, false, true)?;
-    let first_info = raw_info(first.0, 256 * 1024, false)?;
-    let first_meta = meta_of(first.0)?;
+    let first = open_file_relative(parent.raw(), &name, false, true)?;
+    let first_info = raw_info(first.raw(), 256 * 1024, false)?;
+    let first_meta = meta_of(first.raw())?;
     if first_info.hash != expected_hash {
         drop(first);
         return Err(SafeError::new(
@@ -836,9 +1168,9 @@ pub fn delete_file(root: &str, relative: &str, expected_hash: &str) -> SafeResul
             "The file changed after it was planned",
         ));
     }
-    let check = open_file_relative(parent.0, &name, false, false)?;
-    let check_info = raw_info(check.0, 256 * 1024, false)?;
-    let check_meta = meta_of(check.0)?;
+    let check = open_file_relative(parent.raw(), &name, false, false)?;
+    let check_info = raw_info(check.raw(), 256 * 1024, false)?;
+    let check_meta = meta_of(check.raw())?;
     drop(check);
     if check_meta.id != first_meta.id
         || check_meta.size != first_meta.size
@@ -851,13 +1183,13 @@ pub fn delete_file(root: &str, relative: &str, expected_hash: &str) -> SafeResul
             "The file changed before it was deleted",
         ));
     }
-    if !dispose_handle(first.0) {
+    if !dispose_handle(first.raw()) {
         drop(first);
         return Err(SafeError::new("file.write_failed", "The file could not be deleted"));
     }
     drop(first);
-    flush_directory(parent.0)?;
-    match open_file_relative(parent.0, &name, false, false) {
+    flush_directory(parent.raw())?;
+    match open_file_relative(parent.raw(), &name, false, false) {
         Ok(_) => Err(SafeError::new("file.verify_failed", "The deleted file is still visible")),
         Err(error) if error.code == "file.not_found" => Ok(true),
         Err(_) => Err(SafeError::new("file.verify_failed", "The deletion could not be verified")),
@@ -876,7 +1208,7 @@ pub fn recovery_usage(recovery_dir: &str) -> SafeResult<RecoveryUsage> {
 pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner> {
     let dir = open_recovery_dir(recovery_dir)?;
     let lock = match nt_open_relative(
-        dir.0,
+        dir.raw(),
         ".recovery.lock",
         GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
         FILE_SHARE_READ,
@@ -891,11 +1223,11 @@ pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner
             return Err(SafeError::new("lock.failed", "The recovery lock could not be opened"));
         }
     };
-    ensure_regular(lock.0)?;
+    ensure_regular(lock.raw())?;
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         LockFileEx(
-            lock.0,
+            lock.raw(),
             LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
             0,
             u32::MAX,
@@ -919,7 +1251,7 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     let dir = open_recovery_dir(recovery_dir)?;
     let source_name = format!("{}.intent", change_id);
     let target_name = format!("{}.recovering", change_id);
-    let source = match open_file_relative(dir.0, &source_name, true, true) {
+    let source = match open_file_relative(dir.raw(), &source_name, true, true) {
         Ok(handle) => handle,
         Err(error) if error.code == "file.not_found" => {
             return Err(SafeError::new("recovery.intent_missing", "The recovery intent does not exist"));
@@ -934,7 +1266,7 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     let ptr = storage.as_mut_ptr() as *mut FILE_RENAME_INFORMATION;
     unsafe {
         (*ptr).ReplaceIfExists = 0;
-        (*ptr).RootDirectory = dir.0;
+        (*ptr).RootDirectory = dir.raw();
         (*ptr).FileNameLength = (units.len() * 2) as ULONG;
         let name_ptr = std::ptr::addr_of_mut!((*ptr).FileName) as *mut u16;
         std::ptr::copy_nonoverlapping(units.as_ptr(), name_ptr, units.len());
@@ -942,7 +1274,7 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     let status = unsafe {
         let mut io: IO_STATUS_BLOCK = std::mem::zeroed();
         NtSetInformationFile(
-            source.0,
+            source.raw(),
             &mut io,
             storage.as_mut_ptr() as *mut winapi::ctypes::c_void,
             bytes as ULONG,
@@ -960,59 +1292,161 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
         }
         return Err(mapped);
     }
-    flush_directory(dir.0)?;
+    flush_directory(dir.raw())?;
     Ok(())
+}
+
+pub fn write_recovery_stage(
+    recovery_dir: &str,
+    name: &str,
+    data: &[u8],
+    _mode: u32,
+) -> Result<FileInfo, StageError> {
+    let map_err = |error: SafeError| StageError {
+        error,
+        file_flush: false,
+    };
+    validate_recovery_name(name).map_err(map_err)?;
+    let dir = open_recovery_dir(recovery_dir).map_err(map_err)?;
+    let (used, _) = scan_usage_dir(recovery_dir).map_err(map_err)?;
+    let new_size = data.len() as u64;
+    if new_size > RECOVERY_CAP || used.saturating_add(new_size) > RECOVERY_CAP {
+        return Err(map_err(SafeError::new(
+            "recovery.cap_exceeded",
+            "The recovery store reached its 64 MiB limit",
+        )));
+    }
+    let file = match create_file_relative(dir.raw(), name) {
+        Ok(handle) => handle,
+        Err(error) if error.code == "file.exists" => {
+            return Err(map_err(SafeError::new(
+                "recovery.exists",
+                "The recovery file already exists",
+            )));
+        }
+        Err(error) => return Err(map_err(error)),
+    };
+    let mut guard = CleanupGuard::new(dir.raw(), name, file);
+    if guard.adopt().is_err() {
+        return Err(stage_cleanup_windows(
+            &mut guard,
+            SafeError::new(
+                "recovery.write_failed",
+                "The recovery file identity could not be read",
+            ),
+            false,
+        ));
+    }
+    let handle = guard.raw();
+    if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE", name) {
+        return Err(stage_cleanup_windows(
+            &mut guard,
+            SafeError::new("recovery.write_failed", "Injected recovery write failure"),
+            false,
+        ));
+    }
+    if let Err(error) = write_bytes(handle, data) {
+        return Err(stage_cleanup_windows(&mut guard, error, false));
+    }
+    let file_flush = if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_FILE_FLUSH", name) {
+        Err(SafeError::new(
+            "flush.failed",
+            "The file could not be flushed to disk (injected)",
+        ))
+    } else {
+        flush_file(handle)
+    };
+    if let Err(error) = file_flush {
+        return Err(stage_cleanup_windows(&mut guard, error, true));
+    }
+    let info = match raw_info(handle, 256 * 1024 * 1024, false) {
+        Ok(info) => info,
+        Err(error) => return Err(stage_cleanup_windows(&mut guard, error, false)),
+    };
+    if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_REPLACE_BEFORE_VERIFY", name) {
+        let full = std::path::Path::new(recovery_dir).join(name);
+        let _ = std::fs::remove_file(&full);
+        let _ = std::fs::write(&full, b"REPLACED-BY-OTHER-WRITER");
+    }
+    let dir_flush = if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_DIR_FLUSH", name) {
+        Err(SafeError::new("flush.failed", "Directory flush failed (injected)"))
+    } else {
+        flush_directory(dir.raw())
+    };
+    if let Err(error) = dir_flush {
+        return Err(stage_cleanup_windows(&mut guard, error, false));
+    }
+    if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_VERIFY", name) {
+        return Err(stage_cleanup_windows(
+            &mut guard,
+            SafeError::new(
+                "recovery.verify_failed",
+                "The recovery file could not be verified (injected)",
+            ),
+            false,
+        ));
+    }
+    let verify = match open_file_relative(dir.raw(), name, false, false) {
+        Ok(handle) => handle,
+        Err(_) => {
+            return Err(stage_cleanup_windows(
+                &mut guard,
+                SafeError::new("recovery.verify_failed", "The recovery file could not be verified"),
+                false,
+            ));
+        }
+    };
+    let checked = raw_info(verify.raw(), 256 * 1024 * 1024, false);
+    let verify_close = verify.close_checked();
+    let checked = match checked {
+        Ok(info) => info,
+        Err(_) => {
+            return Err(stage_cleanup_windows(
+                &mut guard,
+                SafeError::new("recovery.verify_failed", "The recovery file could not be verified"),
+                false,
+            ));
+        }
+    };
+    if checked.hash != info.hash || checked.size != info.size || checked.id != info.id {
+        let mut stage = stage_cleanup_windows(
+            &mut guard,
+            SafeError::new("recovery.verify_failed", "The recovery file did not verify"),
+            false,
+        );
+        if !verify_close {
+            stage.error = attach_cleanup(
+                CleanupStatus::Failed("CloseHandle failed".to_owned()),
+                stage.error,
+            );
+        }
+        return Err(stage);
+    }
+    let close_status = guard.close_and_disarm();
+    let mut final_status = close_status;
+    if !verify_close {
+        final_status = final_status.merge(CleanupStatus::Failed("CloseHandle failed".to_owned()));
+    }
+    if !final_status.is_ok() {
+        return Err(StageError {
+            error: attach_cleanup(
+                final_status,
+                SafeError::new(
+                    "recovery.write_failed",
+                    "The recovery file handle could not be closed",
+                ),
+            ),
+            file_flush: false,
+        });
+    }
+    Ok(checked)
 }
 
 pub fn write_recovery_file(
     recovery_dir: &str,
     name: &str,
     data: &[u8],
-    _mode: u32,
+    mode: u32,
 ) -> SafeResult<FileInfo> {
-    validate_recovery_name(name)?;
-    let dir = open_recovery_dir(recovery_dir)?;
-    let (used, _) = scan_usage_dir(recovery_dir)?;
-    let new_size = data.len() as u64;
-    if new_size > RECOVERY_CAP || used.saturating_add(new_size) > RECOVERY_CAP {
-        return Err(SafeError::new(
-            "recovery.cap_exceeded",
-            "The recovery store reached its 64 MiB limit",
-        ));
-    }
-    let file = match create_file_relative(dir.0, name) {
-        Ok(handle) => handle,
-        Err(error) if error.code == "file.exists" => {
-            return Err(SafeError::new(
-                "recovery.exists",
-                "The recovery file already exists",
-            ));
-        }
-        Err(error) => return Err(error),
-    };
-    let outcome = (|| -> SafeResult<FileInfo> {
-        write_bytes(file.0, data)?;
-        flush_file(file.0)?;
-        raw_info(file.0, 256 * 1024 * 1024, false)
-    })();
-    let info = match outcome {
-        Ok(info) => info,
-        Err(error) => {
-            dispose_handle(file.0);
-            drop(file);
-            return Err(error);
-        }
-    };
-    if let Err(error) = flush_directory(dir.0) {
-        dispose_handle(file.0);
-        drop(file);
-        return Err(error);
-    }
-    drop(file);
-    let verify = open_file_relative(dir.0, name, false, false)?;
-    let checked = raw_info(verify.0, 256 * 1024 * 1024, false)?;
-    if checked.hash != info.hash || checked.size != info.size || checked.id != info.id {
-        return Err(SafeError::new("recovery.verify_failed", "The recovery file did not verify"));
-    }
-    Ok(checked)
+    write_recovery_stage(recovery_dir, name, data, mode).map_err(|stage| stage.error)
 }
