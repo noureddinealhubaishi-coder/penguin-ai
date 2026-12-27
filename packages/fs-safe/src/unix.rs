@@ -1,6 +1,10 @@
-use crate::error::{SafeError, SafeResult};
+use crate::error::{attach_cleanup, CleanupStatus, SafeError, SafeResult};
+use crate::hooks;
 use crate::model::{Capability, FileInfo, RecoveryUsage};
-use crate::path::{validate_change_id, validate_recovery_name, validate_relative_path};
+use crate::path::{
+    validate_change_id, validate_recovery_name, validate_relative_path, validate_unix_abs_dir,
+    DirRole,
+};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
@@ -47,6 +51,11 @@ struct RawInfo {
     info: FileInfo,
 }
 
+pub struct StageError {
+    pub error: SafeError,
+    pub file_flush: bool,
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -62,12 +71,15 @@ fn last_errno() -> i32 {
 }
 
 fn injected_flush_failure() -> bool {
-    std::env::var_os("PENGUIN_FS_SAFE_TEST_FAIL_DIRECTORY_FLUSH").is_some()
+    hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_DIRECTORY_FLUSH")
 }
 
 fn fsync_file(fd: RawFd) -> SafeResult<()> {
     if unsafe { libc::fsync(fd) } != 0 {
-        return Err(SafeError::new("flush.failed", "The file could not be flushed to disk"));
+        return Err(SafeError::new(
+            "flush.failed",
+            "The file could not be flushed to disk",
+        ));
     }
     Ok(())
 }
@@ -85,7 +97,149 @@ fn flush_directory(fd: RawFd) -> SafeResult<()> {
     Ok(())
 }
 
+fn flush_created_dir(fd: RawFd, injected: bool) -> SafeResult<()> {
+    if injected {
+        return Err(SafeError::new(
+            "flush.failed",
+            "Parent directory flush failed (injected)",
+        ));
+    }
+    if unsafe { libc::fsync(fd) } != 0 {
+        return Err(SafeError::new(
+            "flush.failed",
+            "The directory could not be flushed to disk",
+        ));
+    }
+    Ok(())
+}
+
+fn close_fd_checked(fd: RawFd) -> CleanupStatus {
+    if fd < 0 {
+        return CleanupStatus::Ok;
+    }
+    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP") {
+        unsafe {
+            libc::close(fd);
+        }
+        return CleanupStatus::Failed("close: injected cleanup failure".to_owned());
+    }
+    if unsafe { libc::close(fd) } == 0 {
+        CleanupStatus::Ok
+    } else {
+        CleanupStatus::Failed(format!("close: errno {}", last_errno()))
+    }
+}
+
+fn remove_beneath(parent: RawFd, name: &str) -> CleanupStatus {
+    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP") {
+        return CleanupStatus::Failed("unlinkat: injected cleanup failure".to_owned());
+    }
+    match CString::new(name) {
+        Ok(cname) => {
+            if unsafe { libc::unlinkat(parent, cname.as_ptr(), 0) } == 0 {
+                CleanupStatus::Ok
+            } else {
+                let errno = last_errno();
+                if errno == libc::ENOENT {
+                    CleanupStatus::Ok
+                } else {
+                    CleanupStatus::Failed(format!("unlinkat: errno {}", errno))
+                }
+            }
+        }
+        Err(_) => CleanupStatus::Failed("unlinkat: invalid name".to_owned()),
+    }
+}
+
+/// Removes a file beneath `parent` by name only when its current identity (dev + ino) matches
+/// the identity recorded when we created it. On every exit path the Drop implementation tries
+/// to clean up; explicit callers get the real cleanup status.
+struct CleanupGuard {
+    parent: RawFd,
+    name: String,
+    identity: Option<(u64, u64)>,
+    armed: bool,
+}
+
+impl CleanupGuard {
+    fn new(parent: RawFd, name: &str) -> Self {
+        Self {
+            parent,
+            name: name.to_owned(),
+            identity: None,
+            armed: true,
+        }
+    }
+
+    fn adopt(&mut self, fd: RawFd) -> bool {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return false;
+        }
+        self.identity = Some((st.st_dev as u64, st.st_ino as u64));
+        true
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn cleanup(&mut self) -> CleanupStatus {
+        if !self.armed {
+            return CleanupStatus::Ok;
+        }
+        self.armed = false;
+        let cname = match CString::new(self.name.as_str()) {
+            Ok(value) => value,
+            Err(_) => return CleanupStatus::Failed("invalid cleanup name".to_owned()),
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(self.parent, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+            != 0
+        {
+            let errno = last_errno();
+            if errno == libc::ENOENT {
+                return CleanupStatus::Ok;
+            }
+            return CleanupStatus::Failed(format!("fstatat: errno {}", errno));
+        }
+        let current = (st.st_dev as u64, st.st_ino as u64);
+        match self.identity {
+            Some(identity) if identity == current => remove_beneath(self.parent, &self.name),
+            Some(_) => CleanupStatus::SkippedChanged,
+            None => CleanupStatus::Failed("file identity is unavailable".to_owned()),
+        }
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+fn cleanup_with_fd(
+    guard: &mut CleanupGuard,
+    fd: Option<RawFd>,
+    error: SafeError,
+    file_flush: bool,
+) -> StageError {
+    let mut status = guard.cleanup();
+    if let Some(fd) = fd {
+        status = status.merge(close_fd_checked(fd));
+    }
+    StageError {
+        error: attach_cleanup(status, error),
+        file_flush,
+    }
+}
+
+fn fail_with_fd(guard: &mut CleanupGuard, fd: Option<RawFd>, error: SafeError) -> SafeError {
+    cleanup_with_fd(guard, fd, error, false).error
+}
+
 fn open_root(root: &str) -> SafeResult<DirFd> {
+    validate_unix_abs_dir(root, DirRole::WorkspaceRoot)?;
     let path = cstring(root, "workspace.root_invalid")?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     let fd = unsafe { libc::open(path.as_ptr(), flags) };
@@ -290,14 +444,15 @@ fn temp_name() -> String {
 
 fn open_existing_file(parent: RawFd, name: &str) -> SafeResult<RawFd> {
     let cname = cstring(name, "path.invalid")?;
-    let flags = libc::O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+    // O_NONBLOCK makes openat return immediately on a FIFO instead of blocking for a writer.
+    let flags = libc::O_RDONLY | O_NOFOLLOW | O_CLOEXEC | libc::O_NONBLOCK;
     let fd = unsafe { libc::openat(parent, cname.as_ptr(), flags) };
     if fd < 0 {
         let errno = last_errno();
         let code = match errno {
             libc::ELOOP => "path.symlink",
             libc::ENOENT | libc::ENOTDIR => "file.not_found",
-            libc::EISDIR => "file.not_file",
+            libc::EISDIR | libc::ENXIO => "file.not_file",
             libc::EACCES | libc::EPERM => "file.unreadable",
             _ => "file.open_failed",
         };
@@ -319,11 +474,12 @@ fn create_temp_file(parent: RawFd, mode: u32) -> SafeResult<(RawFd, String)> {
         let fd = unsafe { libc::openat(parent, cname.as_ptr(), flags, (mode & 0o777) as libc::c_uint) };
         if fd >= 0 {
             if unsafe { libc::fchmod(fd, (mode & 0o777) as libc::mode_t) } != 0 {
-                unsafe {
-                    libc::close(fd);
-                    libc::unlinkat(parent, cname.as_ptr(), 0);
-                }
-                return Err(SafeError::new("file.write_failed", "The file mode could not be set"));
+                let mut status = close_fd_checked(fd);
+                status = status.merge(remove_beneath(parent, &name));
+                return Err(attach_cleanup(
+                    status,
+                    SafeError::new("file.write_failed", "The file mode could not be set"),
+                ));
             }
             return Ok((fd, name));
         }
@@ -334,19 +490,16 @@ fn create_temp_file(parent: RawFd, mode: u32) -> SafeResult<(RawFd, String)> {
     Err(SafeError::new("file.write_failed", "A temporary file could not be created"))
 }
 
-fn remove_beneath(parent: RawFd, name: &str) {
-    if let Ok(cname) = CString::new(name) {
-        unsafe {
-            libc::unlinkat(parent, cname.as_ptr(), 0);
-        }
-    }
-}
-
-fn same_state(left: &(String, u64, i64), right: &(String, u64, i64)) -> bool {
+fn same_state(
+    left: &(String, u64, i64),
+    right: &(String, u64, i64),
+) -> bool {
     left.0 == right.0 && left.1 == right.1 && left.2 == right.2
 }
 
 pub fn probe(root: &str, recovery_dir: &str) -> SafeResult<Capability> {
+    validate_unix_abs_dir(root, DirRole::WorkspaceRoot)?;
+    validate_unix_abs_dir(recovery_dir, DirRole::RecoveryDir)?;
     let root_fd = open_root(root)?;
     flush_directory(root_fd.0)?;
     let recovery_fd = open_recovery_dir(recovery_dir)?;
@@ -394,6 +547,24 @@ pub fn create_file(root: &str, relative: &str, content: &[u8], mode: u32) -> Saf
         };
         return Err(SafeError::new(code, "The file could not be created"));
     }
+    let mut guard = CleanupGuard::new(parent.0, &name);
+    if !guard.adopt(fd) {
+        return Err(fail_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new("file.unreadable", "The created file identity could not be read"),
+        ));
+    }
+    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_CREATE_AFTER_OPEN") {
+        return Err(fail_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new(
+                "file.write_failed",
+                "Injected failure after file creation",
+            ),
+        ));
+    }
     let outcome = (|| -> SafeResult<FileInfo> {
         if unsafe { libc::fchmod(fd, (mode & 0o777) as libc::mode_t) } != 0 {
             return Err(SafeError::new("file.write_failed", "The file mode could not be set"));
@@ -403,18 +574,22 @@ pub fn create_file(root: &str, relative: &str, content: &[u8], mode: u32) -> Saf
         let raw = read_file_fd(fd, 256 * 1024, false)?;
         Ok(raw.info)
     })();
-    unsafe { libc::close(fd) };
     let info = match outcome {
         Ok(info) => info,
-        Err(error) => {
-            remove_beneath(parent.0, &name);
-            return Err(error);
-        }
+        Err(error) => return Err(fail_with_fd(&mut guard, Some(fd), error)),
     };
-    if let Err(error) = flush_directory(parent.0) {
-        remove_beneath(parent.0, &name);
-        return Err(error);
+    let close_status = close_fd_checked(fd);
+    if !close_status.is_ok() {
+        let status = close_status.merge(guard.cleanup());
+        return Err(attach_cleanup(
+            status,
+            SafeError::new("file.write_failed", "The created file could not be closed"),
+        ));
     }
+    if let Err(error) = flush_directory(parent.0) {
+        return Err(fail_with_fd(&mut guard, None, error));
+    }
+    guard.disarm();
     let verify = open_existing_file(parent.0, &name)?;
     let checked = read_file_fd(verify, 256 * 1024, false);
     unsafe { libc::close(verify) };
@@ -462,27 +637,36 @@ pub fn edit_file(
     }
     let mode = first_raw.info.mode;
     let (temp_fd, temp_name_str) = create_temp_file(parent.0, mode)?;
-    let temp_info = (|| -> SafeResult<(String, FileInfo)> {
+    let mut temp_guard = CleanupGuard::new(parent.0, &temp_name_str);
+    if !temp_guard.adopt(temp_fd) {
+        return Err(fail_with_fd(
+            &mut temp_guard,
+            Some(temp_fd),
+            SafeError::new("file.unreadable", "The temporary file identity could not be read"),
+        ));
+    }
+    let temp_info = (|| -> SafeResult<FileInfo> {
         write_all_fd(temp_fd, content)?;
         fsync_file(temp_fd)?;
         let raw = read_file_fd(temp_fd, 256 * 1024, false)?;
-        Ok((String::new(), raw.info))
+        Ok(raw.info)
     })();
-    unsafe { libc::close(temp_fd) };
     let temp_info = match temp_info {
-        Ok((_, info)) => info,
-        Err(error) => {
-            remove_beneath(parent.0, &temp_name_str);
-            return Err(error);
-        }
+        Ok(info) => info,
+        Err(error) => return Err(fail_with_fd(&mut temp_guard, Some(temp_fd), error)),
     };
+    let temp_close = close_fd_checked(temp_fd);
+    if !temp_close.is_ok() {
+        let status = temp_close.merge(temp_guard.cleanup());
+        return Err(attach_cleanup(
+            status,
+            SafeError::new("file.write_failed", "The temporary file could not be closed"),
+        ));
+    }
     // Re-check the target immediately before commit.
     let check_fd = match open_existing_file(parent.0, &name) {
         Ok(fd) => fd,
-        Err(error) => {
-            remove_beneath(parent.0, &temp_name_str);
-            return Err(error);
-        }
+        Err(error) => return Err(fail_with_fd(&mut temp_guard, None, error)),
     };
     let check = read_file_fd(check_fd, 256 * 1024, false);
     let mut check_mtime = 0i64;
@@ -490,8 +674,11 @@ pub fn edit_file(
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(check_fd, &mut st) } != 0 {
             unsafe { libc::close(check_fd) };
-            remove_beneath(parent.0, &temp_name_str);
-            return Err(SafeError::new("file.unreadable", "The file could not be re-checked"));
+            return Err(fail_with_fd(
+                &mut temp_guard,
+                None,
+                SafeError::new("file.unreadable", "The file could not be re-checked"),
+            ));
         }
         check_mtime = (st.st_mtime as i64)
             .saturating_mul(1_000_000_000)
@@ -501,27 +688,33 @@ pub fn edit_file(
     unsafe { libc::close(check_fd) };
     let check = match check {
         Ok(raw) => raw,
-        Err(error) => {
-            remove_beneath(parent.0, &temp_name_str);
-            return Err(error);
-        }
+        Err(error) => return Err(fail_with_fd(&mut temp_guard, None, error)),
     };
     let check_state = (check.info.id.clone(), check.info.size as u64, check_mtime);
     let first_with_mtime = (first_state.0, first_state.1, first_mtime);
     let check_expected = (first_with_mtime.0.clone(), first_with_mtime.1, first_mtime);
-    if !same_state(&check_state, &check_expected) || check.info.hash != first_raw.info.hash {
-        remove_beneath(parent.0, &temp_name_str);
-        return Err(SafeError::new(
-            "file.changed_conflict",
-            "The file changed before the edit was committed",
+    if !same_state(&check_state, &check_expected)
+        || check.info.hash != first_raw.info.hash
+    {
+        return Err(fail_with_fd(
+            &mut temp_guard,
+            None,
+            SafeError::new(
+                "file.changed_conflict",
+                "The file changed before the edit was committed",
+            ),
         ));
     }
     let ctemp = cstring(&temp_name_str, "path.invalid")?;
     let cname = cstring(&name, "path.invalid")?;
     if unsafe { libc::renameat(parent.0, ctemp.as_ptr(), parent.0, cname.as_ptr()) } != 0 {
-        remove_beneath(parent.0, &temp_name_str);
-        return Err(SafeError::new("file.write_failed", "The edited file could not be committed"));
+        return Err(fail_with_fd(
+            &mut temp_guard,
+            None,
+            SafeError::new("file.write_failed", "The edited file could not be committed"),
+        ));
     }
+    temp_guard.disarm();
     if let Err(error) = flush_directory(parent.0) {
         return Err(error);
     }
@@ -562,11 +755,7 @@ pub fn delete_file(root: &str, relative: &str, expected_hash: &str) -> SafeResul
     let cname = cstring(&name, "path.invalid")?;
     if unsafe { libc::unlinkat(parent.0, cname.as_ptr(), 0) } != 0 {
         let errno = last_errno();
-        let code = if errno == libc::ENOENT {
-            "file.changed_conflict"
-        } else {
-            "file.write_failed"
-        };
+        let code = if errno == libc::ENOENT { "file.changed_conflict" } else { "file.write_failed" };
         return Err(SafeError::new(code, "The file could not be deleted"));
     }
     flush_directory(parent.0)?;
@@ -582,34 +771,139 @@ pub fn delete_file(root: &str, relative: &str, expected_hash: &str) -> SafeResul
 }
 
 fn ensure_recovery_dir(path: &str) -> SafeResult<DirFd> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(SafeError::new("recovery.invalid_dir", "Recovery directory is invalid"));
-    }
-    if !Path::new(path).is_absolute() {
-        return Err(SafeError::new("recovery.invalid_dir", "Recovery directory must be absolute"));
-    }
+    validate_unix_abs_dir(path, DirRole::RecoveryDir)?;
     let cpath = cstring(path, "recovery.invalid_dir")?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    let mut fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+    if fd >= 0 {
+        if unsafe { libc::fchmod(fd, 0o700) } != 0 {
+            unsafe { libc::close(fd) };
+            return Err(SafeError::new(
+                "recovery.permissions",
+                "Recovery directory permissions could not be set",
+            ));
+        }
+        return Ok(DirFd(fd));
+    }
+    let open_errno = last_errno();
+    if open_errno != libc::ENOENT {
+        let code = if open_errno == libc::ELOOP {
+            "path.symlink"
+        } else {
+            "recovery.invalid_dir"
+        };
+        return Err(SafeError::new(code, "Recovery directory is not a real directory"));
+    }
+    // The directory is missing. Open the direct parent first and never create parents.
+    let parent_string = Path::new(path)
+        .parent()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_owned();
+    if parent_string.is_empty() {
+        return Err(SafeError::new(
+            "recovery.dir_failed",
+            "Recovery directory has no valid parent directory",
+        ));
+    }
+    let cparent = cstring(&parent_string, "recovery.dir_failed")?;
+    let parent_fd = unsafe { libc::open(cparent.as_ptr(), flags) };
+    if parent_fd < 0 {
+        let errno = last_errno();
+        if errno == libc::ELOOP {
+            return Err(SafeError::new("path.symlink", "Recovery parent is a symlink"));
+        }
+        return Err(SafeError::new(
+            "recovery.dir_failed",
+            format!(
+                "Parent of the recovery directory is missing or invalid (errno {})",
+                errno
+            ),
+        ));
+    }
+    let mut created = false;
+    if unsafe { libc::mkdir(cpath.as_ptr(), 0o700) } == 0 {
+        created = true;
+    } else {
+        let errno = last_errno();
+        if errno != libc::EEXIST {
+            let close_status = close_fd_checked(parent_fd);
+            return Err(attach_cleanup(
+                close_status,
+                SafeError::new(
+                    "recovery.dir_failed",
+                    format!("Recovery directory could not be created (errno {})", errno),
+                ),
+            ));
+        }
+    }
+    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
     if fd < 0 {
-        if last_errno() == libc::ENOENT {
-            if unsafe { libc::mkdir(cpath.as_ptr(), 0o700) } != 0 && last_errno() != libc::EEXIST {
-                return Err(SafeError::new("recovery.dir_failed", "Recovery directory could not be created"));
+        let errno = last_errno();
+        let code = if errno == libc::ELOOP {
+            "path.symlink"
+        } else {
+            "recovery.invalid_dir"
+        };
+        let mut status = CleanupStatus::Ok;
+        if created {
+            if unsafe { libc::rmdir(cpath.as_ptr()) } != 0 && last_errno() != libc::ENOENT {
+                status = CleanupStatus::Failed(format!("rmdir: errno {}", last_errno()));
             }
-            fd = unsafe { libc::open(cpath.as_ptr(), flags) };
         }
-        if fd < 0 {
-            let code = if last_errno() == libc::ELOOP {
-                "path.symlink"
-            } else {
-                "recovery.invalid_dir"
-            };
-            return Err(SafeError::new(code, "Recovery directory is not a real directory"));
+        status = status.merge(close_fd_checked(parent_fd));
+        return Err(attach_cleanup(
+            status,
+            SafeError::new(code, "Recovery directory is not a real directory"),
+        ));
+    }
+    if created {
+        if let Err(error) = flush_created_dir(
+            parent_fd,
+            hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_PARENT_FLUSH"),
+        ) {
+            unsafe { libc::close(fd) };
+            let rmdir_ok = unsafe { libc::rmdir(cpath.as_ptr()) } == 0;
+            let rmdir_errno = if rmdir_ok { 0 } else { last_errno() };
+            let close_status = close_fd_checked(parent_fd);
+            let mut status = close_status;
+            if !rmdir_ok && rmdir_errno != libc::ENOENT {
+                status = CleanupStatus::Failed(format!("rmdir: errno {}", rmdir_errno)).merge(status);
+            }
+            return Err(attach_cleanup(status, error));
         }
+        if let Err(error) = flush_created_dir(fd, false) {
+            unsafe { libc::close(fd) };
+            let rmdir_ok = unsafe { libc::rmdir(cpath.as_ptr()) } == 0;
+            let rmdir_errno = if rmdir_ok { 0 } else { last_errno() };
+            let close_status = close_fd_checked(parent_fd);
+            let mut status = close_status;
+            if !rmdir_ok && rmdir_errno != libc::ENOENT {
+                status = CleanupStatus::Failed(format!("rmdir: errno {}", rmdir_errno)).merge(status);
+            }
+            return Err(attach_cleanup(status, error));
+        }
+    }
+    let parent_close = close_fd_checked(parent_fd);
+    if !parent_close.is_ok() {
+        if created {
+            unsafe { libc::rmdir(cpath.as_ptr()) };
+        }
+        unsafe { libc::close(fd) };
+        return Err(attach_cleanup(
+            parent_close,
+            SafeError::new(
+                "recovery.dir_failed",
+                "Parent directory handle could not be closed",
+            ),
+        ));
     }
     if unsafe { libc::fchmod(fd, 0o700) } != 0 {
         unsafe { libc::close(fd) };
-        return Err(SafeError::new("recovery.permissions", "Recovery directory permissions could not be set"));
+        return Err(SafeError::new(
+            "recovery.permissions",
+            "Recovery directory permissions could not be set",
+        ));
     }
     Ok(DirFd(fd))
 }
@@ -679,11 +973,7 @@ pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner
     let flags = libc::O_RDWR | libc::O_CREAT | O_NOFOLLOW | O_CLOEXEC;
     let fd = unsafe { libc::openat(dir.0, name.as_ptr(), flags, 0o600 as libc::c_uint) };
     if fd < 0 {
-        let code = if last_errno() == libc::ELOOP {
-            "path.symlink"
-        } else {
-            "lock.failed"
-        };
+        let code = if last_errno() == libc::ELOOP { "path.symlink" } else { "lock.failed" };
         return Err(SafeError::new(code, "The recovery lock could not be opened"));
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -724,7 +1014,8 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
         return Err(SafeError::new("recovery.intent_invalid", "The recovery intent is not a regular file"));
     }
     let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(dir.0, ctarget.as_ptr(), &mut dst_st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+    if unsafe { libc::fstatat(dir.0, ctarget.as_ptr(), &mut dst_st, libc::AT_SYMLINK_NOFOLLOW) } == 0
+    {
         return Err(SafeError::new("recovery.already_claimed", "A recovering file already exists"));
     }
     #[cfg(target_os = "linux")]
@@ -753,11 +1044,7 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     // macOS and POSIX fallbacks: linkat fails if the destination exists, then remove the intent.
     if unsafe { libc::linkat(dir.0, csource.as_ptr(), dir.0, ctarget.as_ptr(), 0) } != 0 {
         let errno = last_errno();
-        let code = if errno == libc::EEXIST {
-            "recovery.already_claimed"
-        } else {
-            "recovery.claim_failed"
-        };
+        let code = if errno == libc::EEXIST { "recovery.already_claimed" } else { "recovery.claim_failed" };
         return Err(SafeError::new(code, "The recovery intent could not be claimed"));
     }
     if unsafe { libc::unlinkat(dir.0, csource.as_ptr(), 0) } != 0 {
@@ -767,23 +1054,27 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     Ok(())
 }
 
-pub fn write_recovery_file(
+pub fn write_recovery_stage(
     recovery_dir: &str,
     name: &str,
     data: &[u8],
     mode: u32,
-) -> SafeResult<FileInfo> {
-    validate_recovery_name(name)?;
-    let dir = open_recovery_dir(recovery_dir)?;
-    let (used, _) = scan_usage_fd(dir.0)?;
+) -> Result<FileInfo, StageError> {
+    let map_err = |error: SafeError| StageError {
+        error,
+        file_flush: false,
+    };
+    validate_recovery_name(name).map_err(map_err)?;
+    let dir = open_recovery_dir(recovery_dir).map_err(map_err)?;
+    let (used, _) = scan_usage_fd(dir.0).map_err(map_err)?;
     let new_size = data.len() as u64;
     if new_size > RECOVERY_CAP || used.saturating_add(new_size) > RECOVERY_CAP {
-        return Err(SafeError::new(
+        return Err(map_err(SafeError::new(
             "recovery.cap_exceeded",
             "The recovery store reached its 64 MiB limit",
-        ));
+        )));
     }
-    let cname = cstring(name, "recovery.invalid_name")?;
+    let cname = cstring(name, "recovery.invalid_name").map_err(map_err)?;
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | O_NOFOLLOW | O_CLOEXEC;
     let fd = unsafe { libc::openat(dir.0, cname.as_ptr(), flags, 0o600 as libc::c_uint) };
     if fd < 0 {
@@ -793,39 +1084,146 @@ pub fn write_recovery_file(
             libc::ELOOP => "path.symlink",
             _ => "recovery.write_failed",
         };
-        return Err(SafeError::new(code, "The recovery file could not be created"));
+        return Err(map_err(SafeError::new(code, "The recovery file could not be created")));
     }
-    let outcome = (|| -> SafeResult<FileInfo> {
-        let _ = mode;
-        if unsafe { libc::fchmod(fd, 0o600 as libc::mode_t) } != 0 {
-            return Err(SafeError::new("recovery.permissions", "The recovery file mode could not be set"));
+    let mut guard = CleanupGuard::new(dir.0, name);
+    if !guard.adopt(fd) {
+        return Err(cleanup_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new("recovery.write_failed", "The recovery file identity could not be read"),
+            false,
+        ));
+    }
+    let _ = mode;
+    if unsafe { libc::fchmod(fd, 0o600 as libc::mode_t) } != 0 {
+        return Err(cleanup_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new("recovery.permissions", "The recovery file mode could not be set"),
+            false,
+        ));
+    }
+    if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE", name) {
+        return Err(cleanup_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new("recovery.write_failed", "Injected recovery write failure"),
+            false,
+        ));
+    }
+    if let Err(error) = write_all_fd(fd, data) {
+        return Err(cleanup_with_fd(&mut guard, Some(fd), error, false));
+    }
+    let file_flush = if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_FILE_FLUSH", name) {
+        Err(SafeError::new(
+            "flush.failed",
+            "The file could not be flushed to disk (injected)",
+        ))
+    } else {
+        fsync_file(fd)
+    };
+    if let Err(error) = file_flush {
+        return Err(cleanup_with_fd(&mut guard, Some(fd), error, true));
+    }
+    let info = match read_file_fd(fd, 256 * 1024 * 1024, false) {
+        Ok(raw) => raw.info,
+        Err(error) => return Err(cleanup_with_fd(&mut guard, Some(fd), error, false)),
+    };
+    if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_REPLACE_BEFORE_VERIFY", name) {
+        let _ = unsafe { libc::unlinkat(dir.0, cname.as_ptr(), 0) };
+        let rfd = unsafe {
+            libc::openat(
+                dir.0,
+                cname.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if rfd >= 0 {
+            let _ = write_all_fd(rfd, b"REPLACED-BY-OTHER-WRITER");
+            unsafe { libc::close(rfd) };
         }
-        write_all_fd(fd, data)?;
-        fsync_file(fd)?;
-        let raw = read_file_fd(fd, 256 * 1024 * 1024, false)?;
-        Ok(raw.info)
-    })();
-    unsafe { libc::close(fd) };
-    let info = match outcome {
-        Ok(info) => info,
-        Err(error) => {
-            remove_beneath(dir.0, name);
-            return Err(error);
+    }
+    let dir_flush = if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_DIR_FLUSH", name) {
+        Err(SafeError::new("flush.failed", "Directory flush failed (injected)"))
+    } else {
+        flush_directory(dir.0)
+    };
+    if let Err(error) = dir_flush {
+        return Err(cleanup_with_fd(&mut guard, Some(fd), error, false));
+    }
+    if hooks::matches_suffix("PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_VERIFY", name) {
+        return Err(cleanup_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new(
+                "recovery.verify_failed",
+                "The recovery file could not be verified (injected)",
+            ),
+            false,
+        ));
+    }
+    let vfd = unsafe {
+        libc::openat(
+            dir.0,
+            cname.as_ptr(),
+            libc::O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+        )
+    };
+    if vfd < 0 {
+        return Err(cleanup_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new("recovery.verify_failed", "The recovery file could not be verified"),
+            false,
+        ));
+    }
+    let checked = read_file_fd(vfd, 256 * 1024 * 1024, false);
+    let verify_close = close_fd_checked(vfd);
+    let checked = match checked {
+        Ok(raw) => raw.info,
+        Err(_) => {
+            return Err(cleanup_with_fd(
+                &mut guard,
+                Some(fd),
+                SafeError::new("recovery.verify_failed", "The recovery file could not be verified"),
+                false,
+            ));
         }
     };
-    if let Err(error) = flush_directory(dir.0) {
-        remove_beneath(dir.0, name);
-        return Err(error);
-    }
-    let fd = unsafe { libc::openat(dir.0, cname.as_ptr(), libc::O_RDONLY | O_NOFOLLOW | O_CLOEXEC) };
-    if fd < 0 {
-        return Err(SafeError::new("recovery.verify_failed", "The recovery file could not be verified"));
-    }
-    let checked = read_file_fd(fd, 256 * 1024 * 1024, false);
-    unsafe { libc::close(fd) };
-    let checked = checked?.info;
     if checked.hash != info.hash || checked.size != info.size || checked.id != info.id {
-        return Err(SafeError::new("recovery.verify_failed", "The recovery file did not verify"));
+        let stage = cleanup_with_fd(
+            &mut guard,
+            Some(fd),
+            SafeError::new("recovery.verify_failed", "The recovery file did not verify"),
+            false,
+        );
+        let stage = StageError {
+            error: attach_cleanup(verify_close, stage.error),
+            file_flush: false,
+        };
+        return Err(stage);
+    }
+    guard.disarm();
+    let close_status = close_fd_checked(fd).merge(verify_close);
+    if !close_status.is_ok() {
+        return Err(StageError {
+            error: attach_cleanup(
+                close_status,
+                SafeError::new("recovery.write_failed", "The recovery file handle could not be closed"),
+            ),
+            file_flush: false,
+        });
     }
     Ok(checked)
+}
+
+pub fn write_recovery_file(
+    recovery_dir: &str,
+    name: &str,
+    data: &[u8],
+    mode: u32,
+) -> SafeResult<FileInfo> {
+    write_recovery_stage(recovery_dir, name, data, mode).map_err(|stage| stage.error)
 }
