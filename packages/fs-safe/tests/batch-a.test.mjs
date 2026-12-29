@@ -548,6 +548,178 @@ test('T7 callback exception keeps all durable files, releases the lock and reach
   }
 });
 
+test('T8 prepared failure with failing cleanup returns cleanup.failed and keeps snapshot and partial detail', (t) => {
+  if (!isWindows) {
+    t.skip(
+      'Unix FAIL_CLEANUP also fails the preceding snapshot close, so the prepared stage is never reached',
+    );
+    return;
+  }
+  const fx = fixture();
+  let calls = 0;
+  process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE'] = 'chg_t8.prepared';
+  process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'] = '1';
+  let thrown;
+  try {
+    thrown = expectCode(
+      () =>
+        runAfterDurableAttempting(
+          {
+            root: fx.root,
+            recoveryDir: fx.recovery,
+            changeId: 'chg_t8',
+            snapshot: 'S',
+            prepared: 'P',
+            attempting: 'A',
+          },
+          () => {
+            calls += 1;
+          },
+        ),
+      'cleanup.failed',
+    );
+  } finally {
+    delete process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE'];
+    delete process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'];
+  }
+  try {
+    assert.equal(thrown.code, 'cleanup.failed');
+    const message = String(thrown.message);
+    assert.match(message, /^(cleanup\.failed|recovery\.partial): /);
+    const body = message.replace(/^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+:\s*/, '');
+    assert.ok(
+      body.startsWith('recovery.partial: durable stages [snapshot]; prepared failed with cleanup.failed: '),
+      `unexpected message: ${message}`,
+    );
+    assert.deepEqual(thrown.recoveryPartial, {
+      durableStages: ['snapshot'],
+      failedStage: 'prepared',
+      failedCode: 'cleanup.failed',
+    });
+    assert.equal(calls, 0);
+    assert.equal(readFileSync(join(fx.recovery, 'chg_t8.snapshot'), 'utf8'), 'S');
+    // The injected cleanup failure prevents removal of the failed prepared file, and reports
+    // that fact instead of claiming a clean rollback. The attempting stage is never created.
+    assert.equal(existsSync(join(fx.recovery, 'chg_t8.prepared')), true);
+    assert.equal(existsSync(join(fx.recovery, 'chg_t8.attempting')), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('T9 attempting failure with failing cleanup returns cleanup.failed and keeps snapshot and prepared', (t) => {
+  if (!isWindows) {
+    t.skip(
+      'Unix FAIL_CLEANUP also fails the preceding snapshot close, so the attempting stage is never reached',
+    );
+    return;
+  }
+  const fx = fixture();
+  let calls = 0;
+  process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE'] = 'chg_t9.attempting';
+  process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'] = '1';
+  let thrown;
+  try {
+    thrown = expectCode(
+      () =>
+        runAfterDurableAttempting(
+          {
+            root: fx.root,
+            recoveryDir: fx.recovery,
+            changeId: 'chg_t9',
+            snapshot: 'S',
+            prepared: 'P',
+            attempting: 'A',
+          },
+          () => {
+            calls += 1;
+          },
+        ),
+      'cleanup.failed',
+    );
+  } finally {
+    delete process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE'];
+    delete process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'];
+  }
+  try {
+    assert.equal(thrown.code, 'cleanup.failed');
+    const message = String(thrown.message);
+    const body = message.replace(/^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+:\s*/, '');
+    assert.ok(
+      body.startsWith(
+        'recovery.partial: durable stages [snapshot, prepared]; attempting failed with cleanup.failed: ',
+      ),
+      `unexpected message: ${message}`,
+    );
+    assert.deepEqual(thrown.recoveryPartial, {
+      durableStages: ['snapshot', 'prepared'],
+      failedStage: 'attempting',
+      failedCode: 'cleanup.failed',
+    });
+    assert.equal(calls, 0);
+    assert.equal(readFileSync(join(fx.recovery, 'chg_t9.snapshot'), 'utf8'), 'S');
+    assert.equal(readFileSync(join(fx.recovery, 'chg_t9.prepared'), 'utf8'), 'P');
+    assert.equal(existsSync(join(fx.recovery, 'chg_t9.attempting')), true);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('T10 verify failure after replacement during prepared returns cleanup.skipped_changed', () => {
+  const fx = fixture();
+  let calls = 0;
+  process.env['PENGUIN_FS_SAFE_TEST_REPLACE_BEFORE_VERIFY'] = 'chg_t10.prepared';
+  process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_VERIFY'] = 'chg_t10.prepared';
+  let thrown;
+  try {
+    thrown = expectCode(
+      () =>
+        runAfterDurableAttempting(
+          {
+            root: fx.root,
+            recoveryDir: fx.recovery,
+            changeId: 'chg_t10',
+            snapshot: 'S',
+            prepared: 'P',
+            attempting: 'A',
+          },
+          () => {
+            calls += 1;
+          },
+        ),
+      'cleanup.skipped_changed',
+    );
+  } finally {
+    delete process.env['PENGUIN_FS_SAFE_TEST_REPLACE_BEFORE_VERIFY'];
+    delete process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_VERIFY'];
+  }
+  try {
+    assert.equal(thrown.code, 'cleanup.skipped_changed');
+    const message = String(thrown.message);
+    const body = message.replace(/^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+:\s*/, '');
+    assert.ok(
+      body.startsWith(
+        'recovery.partial: durable stages [snapshot]; prepared failed with cleanup.skipped_changed: ',
+      ),
+      `unexpected message: ${message}`,
+    );
+    assert.deepEqual(thrown.recoveryPartial, {
+      durableStages: ['snapshot'],
+      failedStage: 'prepared',
+      failedCode: 'cleanup.skipped_changed',
+    });
+    assert.equal(calls, 0);
+    assert.equal(readFileSync(join(fx.recovery, 'chg_t10.snapshot'), 'utf8'), 'S');
+    assert.equal(
+      readFileSync(join(fx.recovery, 'chg_t10.prepared'), 'utf8'),
+      'REPLACED-BY-OTHER-WRITER',
+    );
+    assert.equal(existsSync(join(fx.recovery, 'chg_t10.attempting')), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test('R1 parent directory flush failure refuses probe and removes the new empty recovery directory', () => {
   const fx = fixture();
   process.env['PENGUIN_FS_SAFE_TEST_FAIL_PARENT_FLUSH'] = '1';
