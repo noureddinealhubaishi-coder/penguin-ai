@@ -130,3 +130,47 @@ jobs:
       - name: Run native tests
         working-directory: packages/fs-safe
         run: node --test tests/*.test.mjs
+
+  fs-safe-release-clean:
+    name: fs-safe clean release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    steps:
+      - name: Checkout (SHA-256 repository)
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git config --global --add safe.directory "$PWD"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}" || git fetch -q --depth=1 origin "${GITHUB_REF}"
+          git checkout -q --detach FETCH_HEAD
+          git log --oneline -1
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: packages/fs-safe
+
+      - name: Build native module (normal release, no test hooks)
+        working-directory: packages/fs-safe
+        env:
+          FS_SAFE_TEST_HOOKS: ''
+        run: node scripts/build-native.mjs
+
+      - name: Check normal build has no test hooks
+        run: node packages/fs-safe/tests/normal-build-check.mjs
