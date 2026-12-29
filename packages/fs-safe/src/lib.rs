@@ -103,6 +103,27 @@ pub fn write_recovery_file(
         .map_err(SafeError::into_napi)
 }
 
+/// Keeps the durable stages and the failed stage in the message. When cleanup of the failed
+/// stage reports `cleanup.failed` or `cleanup.skipped_changed`, that code is returned in the
+/// error code instead of being hidden inside `recovery.partial`.
+fn partial_stage_error(completed: &[&str], failed_stage: &str, error: SafeError) -> napi::Error {
+    let code = match error.code {
+        "cleanup.failed" | "cleanup.skipped_changed" => error.code,
+        _ => "recovery.partial",
+    };
+    SafeError::new(
+        code,
+        format!(
+            "recovery.partial: durable stages [{}]; {} failed with {}: {}",
+            completed.join(", "),
+            failed_stage,
+            error.code,
+            error.message
+        ),
+    )
+    .into_napi()
+}
+
 /// Writes the snapshot, prepared and attempting recovery files in that order, each durably
 /// flushed, and only then invokes the JavaScript callback. A failure at any step returns
 /// before the callback is called, so no workspace write can run without durable attempting.
@@ -137,17 +158,7 @@ pub fn after_durable_attempting(
         0o600,
     ) {
         Ok(_) => completed.push("prepared"),
-        Err(stage) => {
-            return Err(SafeError::new(
-                "recovery.partial",
-                format!(
-                    "Recovery is partial: durable stages [{}]; prepared failed with {}",
-                    completed.join(", "),
-                    stage.error.code
-                ),
-            )
-            .into_napi());
-        }
+        Err(stage) => return Err(partial_stage_error(&completed, "prepared", stage.error)),
     }
 
     match platform::write_recovery_stage(
@@ -161,15 +172,7 @@ pub fn after_durable_attempting(
             if stage.file_flush {
                 return Err(stage.error.into_napi());
             }
-            return Err(SafeError::new(
-                "recovery.partial",
-                format!(
-                    "Recovery is partial: durable stages [{}]; attempting failed with {}",
-                    completed.join(", "),
-                    stage.error.code
-                ),
-            )
-            .into_napi());
+            return Err(partial_stage_error(&completed, "attempting", stage.error));
         }
     }
 

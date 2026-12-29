@@ -119,6 +119,38 @@ function toBuffer(value) {
 }
 
 /**
+ * Native errors carry their code inside the message (`code: detail`). Copy that code onto the
+ * error object, and for a `recovery.partial` body expose the durable and failed stages.
+ */
+function decorateNativeError(error) {
+  if (!error || typeof error !== 'object') {
+    return error;
+  }
+  const message = String(error.message ?? '');
+  const codeMatch = /^([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+):\s*([\s\S]*)$/.exec(message);
+  let body = message;
+  if (codeMatch) {
+    error.code = codeMatch[1];
+    body = codeMatch[2];
+  }
+  const partialMatch =
+    /^recovery\.partial:\s+durable stages \[([^\]]*)\];\s+([a-z0-9_]+) failed with ([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+):/.exec(
+      body,
+    );
+  if (partialMatch) {
+    error.recoveryPartial = {
+      durableStages: partialMatch[1]
+        .split(',')
+        .map((stage) => stage.trim())
+        .filter(Boolean),
+      failedStage: partialMatch[2],
+      failedCode: partialMatch[3],
+    };
+  }
+  return error;
+}
+
+/**
  * Verifies the native capability, writes snapshot -> prepared -> attempting durably, and only
  * then calls `writeCallback`. Any failure before the callback refuses the operation.
  */
@@ -131,14 +163,18 @@ export function runAfterDurableAttempting(options, writeCallback) {
   if (!capability || capability.flush !== true) {
     throw new FsSafeUnavailableError('Directory flush is not available; the write is refused');
   }
-  native.afterDurableAttempting(
-    options.recoveryDir,
-    options.changeId,
-    toBuffer(options.snapshot),
-    toBuffer(options.prepared),
-    toBuffer(options.attempting),
-    () => {
-      writeCallback(native);
-    },
-  );
+  try {
+    native.afterDurableAttempting(
+      options.recoveryDir,
+      options.changeId,
+      toBuffer(options.snapshot),
+      toBuffer(options.prepared),
+      toBuffer(options.attempting),
+      () => {
+        writeCallback(native);
+      },
+    );
+  } catch (error) {
+    throw decorateNativeError(error);
+  }
 }
