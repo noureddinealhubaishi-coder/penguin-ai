@@ -117,7 +117,7 @@ fn close_fd_checked(fd: RawFd) -> CleanupStatus {
     if fd < 0 {
         return CleanupStatus::Ok;
     }
-    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP") {
+    if hooks::value("PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP").as_deref() == Some("1") {
         unsafe {
             libc::close(fd);
         }
@@ -131,8 +131,10 @@ fn close_fd_checked(fd: RawFd) -> CleanupStatus {
 }
 
 fn remove_beneath(parent: RawFd, name: &str) -> CleanupStatus {
-    if hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP") {
-        return CleanupStatus::Failed("unlinkat: injected cleanup failure".to_owned());
+    if let Some(value) = hooks::value("PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP") {
+        if value == "1" || name.ends_with(&value) {
+            return CleanupStatus::Failed("unlinkat: injected cleanup failure".to_owned());
+        }
     }
     match CString::new(name) {
         Ok(cname) => {
