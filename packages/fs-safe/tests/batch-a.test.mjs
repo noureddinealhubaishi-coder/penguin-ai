@@ -548,17 +548,11 @@ test('T7 callback exception keeps all durable files, releases the lock and reach
   }
 });
 
-test('T8 prepared failure with failing cleanup returns cleanup.failed and keeps snapshot and partial detail', (t) => {
-  if (!isWindows) {
-    t.skip(
-      'Unix FAIL_CLEANUP also fails the preceding snapshot close, so the prepared stage is never reached',
-    );
-    return;
-  }
+test('T8 prepared failure with failing cleanup returns cleanup.failed and keeps snapshot and partial detail', () => {
   const fx = fixture();
   let calls = 0;
   process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE'] = 'chg_t8.prepared';
-  process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'] = '1';
+  process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'] = isWindows ? '1' : 'chg_t8.prepared';
   let thrown;
   try {
     thrown = expectCode(
@@ -607,17 +601,11 @@ test('T8 prepared failure with failing cleanup returns cleanup.failed and keeps 
   }
 });
 
-test('T9 attempting failure with failing cleanup returns cleanup.failed and keeps snapshot and prepared', (t) => {
-  if (!isWindows) {
-    t.skip(
-      'Unix FAIL_CLEANUP also fails the preceding snapshot close, so the attempting stage is never reached',
-    );
-    return;
-  }
+test('T9 attempting failure with failing cleanup returns cleanup.failed and keeps snapshot and prepared', () => {
   const fx = fixture();
   let calls = 0;
   process.env['PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE'] = 'chg_t9.attempting';
-  process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'] = '1';
+  process.env['PENGUIN_FS_SAFE_TEST_FAIL_CLEANUP'] = isWindows ? '1' : 'chg_t9.attempting';
   let thrown;
   try {
     thrown = expectCode(
