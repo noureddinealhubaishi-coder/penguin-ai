@@ -149,25 +149,35 @@ fn release_gate_key(key: GateKey) {
     }
 }
 
-struct OwnedHandle(HANDLE);
+const INVALID_HANDLE_USIZE: usize = usize::MAX;
+
+struct OwnedHandle(usize);
 
 impl OwnedHandle {
+    fn new(handle: HANDLE) -> Self {
+        Self(handle as usize)
+    }
+
+    fn get(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+
     fn raw(&self) -> HANDLE {
-        self.0
+        self.get()
     }
 
     fn close_checked(mut self) -> bool {
-        let handle = self.0;
-        self.0 = INVALID_HANDLE_VALUE;
+        let handle = self.get();
+        self.0 = INVALID_HANDLE_USIZE;
         unsafe { CloseHandle(handle) != 0 }
     }
 }
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+        if self.0 != INVALID_HANDLE_USIZE && self.0 != 0 {
             unsafe {
-                CloseHandle(self.0);
+                CloseHandle(self.get());
             }
         }
     }
@@ -393,8 +403,8 @@ fn open_abs_dir(path: &str, role: DirRole, write: bool) -> SafeResult<OwnedHandl
         };
         return Err(win32_error(default_code, "The directory could not be opened"));
     }
-    let owned = OwnedHandle(handle);
-    match ensure_directory(owned.0) {
+    let owned = OwnedHandle::new(handle);
+    match ensure_directory(owned.get()) {
         Ok(()) => Ok(owned),
         Err(error) => {
             if role == DirRole::RecoveryDir && error.code == "workspace.root_invalid" {
@@ -450,7 +460,7 @@ fn nt_open_relative(
     if status < 0 {
         return Err(map_status(status, "file.open_failed"));
     }
-    Ok(OwnedHandle(handle))
+    Ok(OwnedHandle::new(handle))
 }
 
 fn open_child_dir(parent: HANDLE, name: &str, write: bool) -> SafeResult<OwnedHandle> {
@@ -467,7 +477,7 @@ fn open_child_dir(parent: HANDLE, name: &str, write: bool) -> SafeResult<OwnedHa
         FILE_OPEN,
         FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE,
     )?;
-    match ensure_directory(owned.0) {
+    match ensure_directory(owned.get()) {
         Ok(()) => Ok(owned),
         Err(error) => {
             if error.code == "workspace.root_invalid" {
@@ -501,7 +511,7 @@ fn open_file_relative(
         FILE_OPEN,
         FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
     )?;
-    ensure_regular(owned.0)?;
+    ensure_regular(owned.get())?;
     Ok(owned)
 }
 
@@ -514,7 +524,7 @@ fn create_file_relative(parent: HANDLE, name: &str) -> SafeResult<OwnedHandle> {
         FILE_CREATE,
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
     )?;
-    ensure_regular(owned.0)?;
+    ensure_regular(owned.get())?;
     Ok(owned)
 }
 
@@ -544,7 +554,7 @@ fn duplicate_handle(handle: HANDLE) -> SafeResult<OwnedHandle> {
     if ok == 0 {
         return Err(win32_error("file.open_failed", "The directory handle could not be duplicated"));
     }
-    Ok(OwnedHandle(dup))
+    Ok(OwnedHandle::new(dup))
 }
 
 fn open_dir_beneath(root: &OwnedHandle, parents: &[String], write: bool) -> SafeResult<OwnedHandle> {
@@ -960,7 +970,7 @@ fn open_parent_dir(path: &str) -> SafeResult<OwnedHandle> {
             "Parent of the recovery directory is missing or invalid",
         ));
     }
-    let owned = OwnedHandle(handle);
+    let owned = OwnedHandle::new(handle);
     ensure_directory(owned.raw()).map_err(|_| {
         SafeError::new(
             "recovery.dir_failed",
