@@ -1299,11 +1299,41 @@ pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner
 
 fn acquire_recovery_gate_locked(recovery_dir: &str) -> SafeResult<RecoveryGateInner> {
     let dir = open_recovery_dir(recovery_dir)?;
+    let key = match file_id(dir.raw()) {
+        Ok(id) => GateKey(id),
+        Err(_) => {
+            return Err(SafeError::new(
+                "lock.failed",
+                "The recovery lock identity could not be read",
+            ));
+        }
+    };
+    let current = std::thread::current().id();
+    let mut state = lock_gate_state();
+    if let Some(entry) = state.entries.get_mut(&key) {
+        if entry.owner_thread == current {
+            entry.depth = entry.depth.saturating_add(1);
+            drop(dir);
+            return Ok(RecoveryGateInner { key });
+        }
+        drop(dir);
+        return Err(SafeError::new(
+            "lock.busy",
+            "Another recovery operation in this process holds the lock",
+        ));
+    }
+    if state.poisoned.contains(&key) {
+        drop(dir);
+        return Err(SafeError::new(
+            "lock.failed",
+            "The recovery lock is unavailable after a failed release",
+        ));
+    }
     let lock = match nt_open_relative(
         dir.raw(),
         ".recovery.lock",
         GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_SHARE_READ,
         FILE_OPEN_IF,
         FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
     ) {
@@ -1319,39 +1349,6 @@ fn acquire_recovery_gate_locked(recovery_dir: &str) -> SafeResult<RecoveryGateIn
         return Err(SafeError::new(
             "lock.failed",
             "The recovery lock is not a regular file",
-        ));
-    }
-    let key = match file_id(lock.raw()) {
-        Ok(id) => GateKey(id),
-        Err(_) => {
-            return Err(SafeError::new(
-                "lock.failed",
-                "The recovery lock identity could not be read",
-            ));
-        }
-    };
-    let current = std::thread::current().id();
-    let mut state = lock_gate_state();
-    if let Some(entry) = state.entries.get_mut(&key) {
-        if entry.owner_thread == current {
-            entry.depth = entry.depth.saturating_add(1);
-            drop(lock);
-            drop(dir);
-            return Ok(RecoveryGateInner { key });
-        }
-        drop(lock);
-        drop(dir);
-        return Err(SafeError::new(
-            "lock.busy",
-            "Another recovery operation in this process holds the lock",
-        ));
-    }
-    if state.poisoned.contains(&key) {
-        drop(lock);
-        drop(dir);
-        return Err(SafeError::new(
-            "lock.failed",
-            "The recovery lock is unavailable after a failed release",
         ));
     }
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
