@@ -6,10 +6,13 @@ use crate::path::{
     DirRole,
 };
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread::ThreadId;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const O_NOFOLLOW: libc::c_int = libc::O_NOFOLLOW;
@@ -18,21 +21,107 @@ const RECOVERY_CAP: u64 = 64 * 1024 * 1024;
 const TEMP_PREFIX: &str = ".penguin-fs-tmp-";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub struct RecoveryGateInner {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct GateKey {
+    dev: u64,
+    ino: u64,
+}
+
+struct GateLock {
     dir: Option<DirFd>,
     lock_fd: RawFd,
 }
 
-impl Drop for RecoveryGateInner {
-    fn drop(&mut self) {
-        if self.lock_fd >= 0 {
-            unsafe {
-                libc::flock(self.lock_fd, libc::LOCK_UN);
-                libc::close(self.lock_fd);
+impl GateLock {
+    fn release(&mut self) -> Result<(), ()> {
+        let mut failed = hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_LOCK_RELEASE");
+        let fd = self.lock_fd;
+        self.lock_fd = -1;
+        if fd >= 0 {
+            if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
+                failed = true;
+            }
+            if unsafe { libc::close(fd) } != 0 {
+                failed = true;
             }
         }
         let _ = self.dir.take();
+        if failed {
+            Err(())
+        } else {
+            Ok(())
+        }
     }
+}
+
+impl Drop for GateLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+struct GateEntry {
+    owner_thread: ThreadId,
+    depth: u32,
+    lock: GateLock,
+}
+
+struct GateState {
+    entries: HashMap<GateKey, GateEntry>,
+    poisoned: HashSet<GateKey>,
+}
+
+fn lock_gate_state() -> MutexGuard<'static, GateState> {
+    static STATE: OnceLock<Mutex<GateState>> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        Mutex::new(GateState {
+            entries: HashMap::new(),
+            poisoned: HashSet::new(),
+        })
+    });
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub struct RecoveryGateInner {
+    key: GateKey,
+}
+
+impl Drop for RecoveryGateInner {
+    fn drop(&mut self) {
+        release_gate_key(self.key);
+    }
+}
+
+fn release_gate_key(key: GateKey) {
+    let mut state = lock_gate_state();
+    let remove = match state.entries.get_mut(&key) {
+        Some(entry) => {
+            if entry.depth > 1 {
+                entry.depth -= 1;
+                false
+            } else {
+                true
+            }
+        }
+        None => false,
+    };
+    if !remove {
+        return;
+    }
+    let mut entry = match state.entries.remove(&key) {
+        Some(entry) => entry,
+        None => return,
+    };
+    if entry.lock.release().is_err() {
+        state.poisoned.insert(key);
+    }
+}
+
+fn discard_gate_open(fd: RawFd, dir: DirFd) {
+    unsafe {
+        libc::close(fd);
+    }
+    drop(dir);
 }
 
 struct DirFd(RawFd);
@@ -961,6 +1050,7 @@ fn scan_usage_fd(dir: RawFd) -> SafeResult<(u64, u32)> {
 }
 
 pub fn recovery_usage(recovery_dir: &str) -> SafeResult<RecoveryUsage> {
+    let _gate = acquire_recovery_gate_locked(recovery_dir)?;
     let dir = open_recovery_dir(recovery_dir)?;
     let (bytes, files) = scan_usage_fd(dir.0)?;
     Ok(RecoveryUsage {
@@ -970,6 +1060,10 @@ pub fn recovery_usage(recovery_dir: &str) -> SafeResult<RecoveryUsage> {
 }
 
 pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner> {
+    acquire_recovery_gate_locked(recovery_dir)
+}
+
+fn acquire_recovery_gate_locked(recovery_dir: &str) -> SafeResult<RecoveryGateInner> {
     let dir = open_recovery_dir(recovery_dir)?;
     let name = cstring(".recovery.lock", "recovery.invalid_name")?;
     let flags = libc::O_RDWR | libc::O_CREAT | O_NOFOLLOW | O_CLOEXEC;
@@ -985,24 +1079,61 @@ pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner
     }
     if unsafe { libc::fchmod(fd, 0o600) } != 0 {
         unsafe { libc::close(fd) };
-        return Err(SafeError::new("recovery.permissions", "The recovery lock mode could not be set"));
+        return Err(SafeError::new(
+            "recovery.permissions",
+            "The recovery lock mode could not be set",
+        ));
+    }
+    let key = GateKey {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    };
+    let current = std::thread::current().id();
+    let mut state = lock_gate_state();
+    if let Some(entry) = state.entries.get_mut(&key) {
+        if entry.owner_thread == current {
+            entry.depth = entry.depth.saturating_add(1);
+            discard_gate_open(fd, dir);
+            return Ok(RecoveryGateInner { key });
+        }
+        discard_gate_open(fd, dir);
+        return Err(SafeError::new(
+            "lock.busy",
+            "Another recovery operation in this process holds the lock",
+        ));
+    }
+    if state.poisoned.contains(&key) {
+        discard_gate_open(fd, dir);
+        return Err(SafeError::new(
+            "lock.failed",
+            "The recovery lock is unavailable after a failed release",
+        ));
     }
     if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let errno = last_errno();
-        unsafe { libc::close(fd) };
+        discard_gate_open(fd, dir);
         if errno == libc::EWOULDBLOCK || errno == libc::EAGAIN {
             return Err(SafeError::new("lock.busy", "Another recovery process holds the lock"));
         }
         return Err(SafeError::new("lock.failed", "The recovery lock could not be acquired"));
     }
-    Ok(RecoveryGateInner {
-        dir: Some(dir),
-        lock_fd: fd,
-    })
+    state.entries.insert(
+        key,
+        GateEntry {
+            owner_thread: current,
+            depth: 1,
+            lock: GateLock {
+                dir: Some(dir),
+                lock_fd: fd,
+            },
+        },
+    );
+    Ok(RecoveryGateInner { key })
 }
 
 pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     validate_change_id(change_id)?;
+    let _gate = acquire_recovery_gate_locked(recovery_dir)?;
     let dir = open_recovery_dir(recovery_dir)?;
     let source = format!("{}.intent", change_id);
     let target = format!("{}.recovering", change_id);
@@ -1067,6 +1198,7 @@ pub fn write_recovery_stage(
         file_flush: false,
     };
     validate_recovery_name(name).map_err(map_err)?;
+    let _gate = acquire_recovery_gate_locked(recovery_dir).map_err(map_err)?;
     let dir = open_recovery_dir(recovery_dir).map_err(map_err)?;
     let (used, _) = scan_usage_fd(dir.0).map_err(map_err)?;
     let new_size = data.len() as u64;

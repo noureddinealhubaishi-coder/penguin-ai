@@ -139,6 +139,8 @@ pub fn after_durable_attempting(
 ) -> napi::Result<()> {
     let prefix = change_id.as_str();
     path::validate_change_id(prefix).map_err(SafeError::into_napi)?;
+    // One gate covers all three durable stages and the callback on this thread.
+    let _gate = platform::acquire_recovery_gate(&recovery_dir).map_err(SafeError::into_napi)?;
     let mut completed: Vec<&str> = Vec::new();
 
     match platform::write_recovery_stage(

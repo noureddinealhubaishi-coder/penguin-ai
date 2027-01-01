@@ -11,11 +11,14 @@ use ntapi::ntioapi::{
     IO_STATUS_BLOCK, NtCreateFile, NtSetInformationFile,
 };
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread::ThreadId;
 use std::time::{SystemTime, UNIX_EPOCH};
 use winapi::shared::minwindef::{DWORD, FALSE, TRUE};
 use winapi::shared::ntdef::{
@@ -54,21 +57,95 @@ const RECOVERY_CAP: u64 = 64 * 1024 * 1024;
 const TEMP_PREFIX: &str = ".penguin-fs-tmp-";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub struct RecoveryGateInner {
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct GateKey(String);
+
+struct GateLock {
     dir: Option<OwnedHandle>,
     lock: Option<OwnedHandle>,
 }
 
-impl Drop for RecoveryGateInner {
-    fn drop(&mut self) {
+impl GateLock {
+    fn release(&mut self) -> Result<(), ()> {
+        let mut failed = hooks::enabled("PENGUIN_FS_SAFE_TEST_FAIL_LOCK_RELEASE");
         if let Some(lock) = self.lock.take() {
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            unsafe {
-                UnlockFileEx(lock.0, 0, u32::MAX, u32::MAX, &mut overlapped);
+            if unsafe { UnlockFileEx(lock.raw(), 0, u32::MAX, u32::MAX, &mut overlapped) } == 0 {
+                failed = true;
+            }
+            if !lock.close_checked() {
+                failed = true;
             }
         }
-        let _ = self.lock.take();
         let _ = self.dir.take();
+        if failed {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for GateLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+struct GateEntry {
+    owner_thread: ThreadId,
+    depth: u32,
+    lock: GateLock,
+}
+
+struct GateState {
+    entries: HashMap<GateKey, GateEntry>,
+    poisoned: HashSet<GateKey>,
+}
+
+fn lock_gate_state() -> MutexGuard<'static, GateState> {
+    static STATE: OnceLock<Mutex<GateState>> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        Mutex::new(GateState {
+            entries: HashMap::new(),
+            poisoned: HashSet::new(),
+        })
+    });
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub struct RecoveryGateInner {
+    key: GateKey,
+}
+
+impl Drop for RecoveryGateInner {
+    fn drop(&mut self) {
+        release_gate_key(self.key.clone());
+    }
+}
+
+fn release_gate_key(key: GateKey) {
+    let mut state = lock_gate_state();
+    let remove = match state.entries.get_mut(&key) {
+        Some(entry) => {
+            if entry.depth > 1 {
+                entry.depth -= 1;
+                false
+            } else {
+                true
+            }
+        }
+        None => false,
+    };
+    if !remove {
+        return;
+    }
+    let mut entry = match state.entries.remove(&key) {
+        Some(entry) => entry,
+        None => return,
+    };
+    if entry.lock.release().is_err() {
+        state.poisoned.insert(key);
     }
 }
 
@@ -1197,6 +1274,7 @@ pub fn delete_file(root: &str, relative: &str, expected_hash: &str) -> SafeResul
 }
 
 pub fn recovery_usage(recovery_dir: &str) -> SafeResult<RecoveryUsage> {
+    let _gate = acquire_recovery_gate_locked(recovery_dir)?;
     let _dir = open_recovery_dir(recovery_dir)?;
     let (bytes, files) = scan_usage_dir(recovery_dir)?;
     Ok(RecoveryUsage {
@@ -1206,12 +1284,16 @@ pub fn recovery_usage(recovery_dir: &str) -> SafeResult<RecoveryUsage> {
 }
 
 pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner> {
+    acquire_recovery_gate_locked(recovery_dir)
+}
+
+fn acquire_recovery_gate_locked(recovery_dir: &str) -> SafeResult<RecoveryGateInner> {
     let dir = open_recovery_dir(recovery_dir)?;
     let lock = match nt_open_relative(
         dir.raw(),
         ".recovery.lock",
         GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-        FILE_SHARE_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         FILE_OPEN_IF,
         FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
     ) {
@@ -1223,7 +1305,45 @@ pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner
             return Err(SafeError::new("lock.failed", "The recovery lock could not be opened"));
         }
     };
-    ensure_regular(lock.raw())?;
+    if ensure_regular(lock.raw()).is_err() {
+        return Err(SafeError::new(
+            "lock.failed",
+            "The recovery lock is not a regular file",
+        ));
+    }
+    let key = match file_id(lock.raw()) {
+        Ok(id) => GateKey(id),
+        Err(_) => {
+            return Err(SafeError::new(
+                "lock.failed",
+                "The recovery lock identity could not be read",
+            ));
+        }
+    };
+    let current = std::thread::current().id();
+    let mut state = lock_gate_state();
+    if let Some(entry) = state.entries.get_mut(&key) {
+        if entry.owner_thread == current {
+            entry.depth = entry.depth.saturating_add(1);
+            drop(lock);
+            drop(dir);
+            return Ok(RecoveryGateInner { key });
+        }
+        drop(lock);
+        drop(dir);
+        return Err(SafeError::new(
+            "lock.busy",
+            "Another recovery operation in this process holds the lock",
+        ));
+    }
+    if state.poisoned.contains(&key) {
+        drop(lock);
+        drop(dir);
+        return Err(SafeError::new(
+            "lock.failed",
+            "The recovery lock is unavailable after a failed release",
+        ));
+    }
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         LockFileEx(
@@ -1238,16 +1358,27 @@ pub fn acquire_recovery_gate(recovery_dir: &str) -> SafeResult<RecoveryGateInner
     if ok == 0 {
         let code = unsafe { GetLastError() };
         let mapped = if code == 32 || code == 33 { "lock.busy" } else { "lock.failed" };
+        drop(lock);
+        drop(dir);
         return Err(SafeError::new(mapped, "The recovery lock could not be acquired"));
     }
-    Ok(RecoveryGateInner {
-        dir: Some(dir),
-        lock: Some(lock),
-    })
+    state.entries.insert(
+        key.clone(),
+        GateEntry {
+            owner_thread: current,
+            depth: 1,
+            lock: GateLock {
+                dir: Some(dir),
+                lock: Some(lock),
+            },
+        },
+    );
+    Ok(RecoveryGateInner { key })
 }
 
 pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     validate_change_id(change_id)?;
+    let _gate = acquire_recovery_gate_locked(recovery_dir)?;
     let dir = open_recovery_dir(recovery_dir)?;
     let source_name = format!("{}.intent", change_id);
     let target_name = format!("{}.recovering", change_id);
@@ -1307,6 +1438,7 @@ pub fn write_recovery_stage(
         file_flush: false,
     };
     validate_recovery_name(name).map_err(map_err)?;
+    let _gate = acquire_recovery_gate_locked(recovery_dir).map_err(map_err)?;
     let dir = open_recovery_dir(recovery_dir).map_err(map_err)?;
     let (used, _) = scan_usage_dir(recovery_dir).map_err(map_err)?;
     let new_size = data.len() as u64;
