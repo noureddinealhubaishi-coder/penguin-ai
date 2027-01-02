@@ -6,9 +6,10 @@ use crate::path::{
     validate_windows_local_abs_dir, validate_windows_local_abs_dir_text, DirRole,
 };
 use ntapi::ntioapi::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
-    IO_STATUS_BLOCK, NtCreateFile, NtSetInformationFile,
+    FileDirectoryInformation, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DIRECTORY_INFORMATION,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, IO_STATUS_BLOCK, NtCreateFile,
+    NtQueryDirectoryFile, NtSetInformationFile,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -27,9 +28,10 @@ use winapi::shared::ntdef::{
 };
 use winapi::shared::ntstatus::{
     STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_INVALID, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_OBJECT_PATH_SYNTAX_BAD, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION,
+    STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_NO_MORE_FILES, STATUS_NOT_A_DIRECTORY,
+    STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_INVALID, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_PATH_SYNTAX_BAD,
+    STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION,
 };
 use winapi::um::errhandlingapi::GetLastError;
 use winapi::um::fileapi::{
@@ -48,9 +50,9 @@ use winapi::um::winbase::{
 };
 use winapi::um::processthreadsapi::GetCurrentProcess;
 use winapi::um::winnt::{
-    DELETE, DUPLICATE_SAME_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, GENERIC_READ, GENERIC_WRITE, SYNCHRONIZE,
+    DELETE, DUPLICATE_SAME_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, GENERIC_READ, GENERIC_WRITE, SYNCHRONIZE,
 };
 
 const RECOVERY_CAP: u64 = 64 * 1024 * 1024;
@@ -1043,19 +1045,96 @@ fn open_recovery_dir(path: &str) -> SafeResult<OwnedHandle> {
     }
 }
 
-fn scan_usage_dir(path: &str) -> SafeResult<(u64, u32)> {
-    let entries = std::fs::read_dir(path)
-        .map_err(|_| SafeError::new("recovery.scan_failed", "Recovery usage could not be read"))?;
+fn test_pause_after_recovery_open() {
+    let marker = match hooks::value("PENGUIN_FS_SAFE_TEST_PAUSE_AFTER_RECOVERY_OPEN") {
+        Some(value) => value,
+        None => return,
+    };
+    let dir = std::path::Path::new(&marker);
+    if std::fs::write(dir.join("paused"), b"paused").is_err() {
+        return;
+    }
+    let resume = dir.join("resume");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !resume.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn scan_usage_dir(handle: HANDLE) -> SafeResult<(u64, u32)> {
+    let scan_error = || SafeError::new("recovery.scan_failed", "Recovery usage could not be read");
     let mut bytes = 0u64;
     let mut files = 0u32;
-    for entry in entries {
-        let entry = entry
-            .map_err(|_| SafeError::new("recovery.scan_failed", "Recovery usage could not be read"))?;
-        let meta = std::fs::symlink_metadata(entry.path())
-            .map_err(|_| SafeError::new("recovery.scan_failed", "Recovery usage could not be read"))?;
-        if meta.file_type().is_file() {
-            bytes = bytes.saturating_add(meta.len());
-            files = files.saturating_add(1);
+    let mut buffer = vec![0u64; 64 * 1024 / 8];
+    let buffer_len = (buffer.len() * size_of::<u64>()) as ULONG;
+    let header_size = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileName);
+    let mut first = true;
+    loop {
+        let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                handle,
+                null_mut(),
+                None,
+                null_mut(),
+                &mut io,
+                buffer.as_mut_ptr() as *mut winapi::ctypes::c_void,
+                buffer_len,
+                FileDirectoryInformation,
+                0,
+                null_mut(),
+                if first { 1 } else { 0 },
+            )
+        };
+        first = false;
+        if status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE {
+            break;
+        }
+        if status < 0 {
+            return Err(scan_error());
+        }
+        let returned = io.Information;
+        if returned == 0 {
+            break;
+        }
+        let base = buffer.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        loop {
+            if offset + header_size > returned {
+                return Err(scan_error());
+            }
+            let info = unsafe {
+                std::ptr::read_unaligned(base.add(offset) as *const FILE_DIRECTORY_INFORMATION)
+            };
+            let name_units = info.FileNameLength as usize / 2;
+            let name_bytes = name_units * 2;
+            let name_start = offset + header_size;
+            if name_start + name_bytes > returned {
+                return Err(scan_error());
+            }
+            let name_ptr = unsafe { base.add(name_start) as *const u16 };
+            let mut name = String::with_capacity(name_units);
+            for index in 0..name_units {
+                let unit = unsafe { std::ptr::read_unaligned(name_ptr.add(index)) };
+                name.push(char::from_u32(unit as u32).unwrap_or('\u{fffd}'));
+            }
+            if name != "." && name != ".." {
+                let attributes = info.FileAttributes;
+                if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(scan_error());
+                }
+                let size = unsafe { *info.EndOfFile.QuadPart() };
+                if size < 0 {
+                    return Err(scan_error());
+                }
+                bytes = bytes.saturating_add(size as u64);
+                files = files.saturating_add(1);
+            }
+            let next = info.NextEntryOffset as usize;
+            if next == 0 {
+                break;
+            }
+            offset = offset.checked_add(next).ok_or_else(scan_error)?;
         }
     }
     Ok((bytes, files))
@@ -1285,8 +1364,8 @@ pub fn delete_file(root: &str, relative: &str, expected_hash: &str) -> SafeResul
 
 pub fn recovery_usage(recovery_dir: &str) -> SafeResult<RecoveryUsage> {
     let _gate = acquire_recovery_gate_locked(recovery_dir)?;
-    let _dir = open_recovery_dir(recovery_dir)?;
-    let (bytes, files) = scan_usage_dir(recovery_dir)?;
+    let dir = open_recovery_dir(recovery_dir)?;
+    let (bytes, files) = scan_usage_dir(dir.raw())?;
     Ok(RecoveryUsage {
         bytes: bytes.min(i64::MAX as u64) as i64,
         files,
@@ -1447,7 +1526,8 @@ pub fn write_recovery_stage(
     validate_recovery_name(name).map_err(map_err)?;
     let _gate = acquire_recovery_gate_locked(recovery_dir).map_err(map_err)?;
     let dir = open_recovery_dir(recovery_dir).map_err(map_err)?;
-    let (used, _) = scan_usage_dir(recovery_dir).map_err(map_err)?;
+    test_pause_after_recovery_open();
+    let (used, _) = scan_usage_dir(dir.raw()).map_err(map_err)?;
     let new_size = data.len() as u64;
     if new_size > RECOVERY_CAP || used.saturating_add(new_size) > RECOVERY_CAP {
         return Err(map_err(SafeError::new(

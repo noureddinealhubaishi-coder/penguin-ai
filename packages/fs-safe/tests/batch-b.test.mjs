@@ -2,14 +2,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import {
+  closeSync,
   existsSync,
+  ftruncateSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -648,6 +652,387 @@ test('L10: releasing a RecoveryGate twice is safe and leaves the gate usable', (
     writeRecoveryFile(fx.recovery, 'chg_l10.second', 'B');
     assert.equal(existsSync(join(fx.recovery, 'chg_l10.second')), true);
   } finally {
+    fx.cleanup();
+  }
+});
+
+const CAP = 64 * 1024 * 1024;
+const TEN_MIB = 10 * 1024 * 1024;
+
+function makeFiller(recovery, name, size) {
+  mkdirSync(recovery, { recursive: true });
+  const fd = openSync(join(recovery, name), 'w');
+  try {
+    ftruncateSync(fd, size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function waitForPath(path, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) {
+      throw new Error(`timeout waiting for ${path}`);
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+  }
+}
+
+function contenderSource(fx, writeName, changeId) {
+  return `
+    ${childImports}
+    const recovery = ${JSON.stringify(fx.recovery)};
+    let writeCode = 'OK';
+    try {
+      writeRecoveryFile(recovery, ${JSON.stringify(writeName)}, 'B');
+    } catch (error) {
+      writeCode = errCode(error);
+    }
+    let callbackCalls = 0;
+    let afterCode = 'OK';
+    try {
+      runAfterDurableAttempting(
+        {
+          root: ${JSON.stringify(fx.root)},
+          recoveryDir: recovery,
+          changeId: ${JSON.stringify(changeId)},
+          snapshot: 'S',
+          prepared: 'P',
+          attempting: 'A',
+        },
+        () => {
+          callbackCalls += 1;
+        },
+      );
+    } catch (error) {
+      afterCode = errCode(error);
+    }
+    process.stdout.write(JSON.stringify({ writeCode, afterCode, callbackCalls }) + '\\n');
+  `;
+}
+
+function pausedWriterSource(fx, name, payload) {
+  return `
+    ${childImports}
+    let code = 'OK';
+    let size = 0;
+    try {
+      const info = writeRecoveryFile(${JSON.stringify(fx.recovery)}, ${JSON.stringify(name)}, ${JSON.stringify(payload)});
+      size = info.size;
+    } catch (error) {
+      code = errCode(error);
+    }
+    process.stdout.write(JSON.stringify({ code, size }) + '\\n');
+  `;
+}
+
+function concurrentWriterSource(fx, name, payloadExpr, retry) {
+  return `
+    ${childImports}
+    const name = ${JSON.stringify(name)};
+    const recovery = ${JSON.stringify(fx.recovery)};
+    const payload = ${payloadExpr};
+    const deadline = Date.now() + 30000;
+    let code = 'OK';
+    let size = 0;
+    for (;;) {
+      try {
+        const info = writeRecoveryFile(recovery, name, payload);
+        size = info.size;
+        code = 'OK';
+        break;
+      } catch (error) {
+        code = errCode(error);
+        if (${retry} && code === 'lock.busy' && Date.now() < deadline) {
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, 15));
+          continue;
+        }
+        break;
+      }
+    }
+    process.stdout.write(JSON.stringify({ name, code, size }) + '\\n');
+  `;
+}
+
+test('C1: exactly 64 MiB is allowed, one more byte gets recovery.cap_exceeded and no file is deleted', () => {
+  const fx = fixture();
+  try {
+    makeFiller(fx.recovery, 'filler.bin', CAP - 16);
+    const fitted = writeRecoveryFile(fx.recovery, 'c1_fit.bin', 'x'.repeat(16));
+    assert.equal(fitted.size, 16);
+    let usage = recoveryUsage(fx.recovery);
+    let actual = actualRecoveryFiles(fx.recovery);
+    assert.equal(usage.bytes, CAP);
+    assert.equal(usage.files, actual.files.length);
+    assert.equal(usage.bytes, actual.bytes);
+    assert.equal(actual.files.includes('.recovery.lock'), true);
+
+    expectCode(() => writeRecoveryFile(fx.recovery, 'c1_over.bin', 'y'), 'recovery.cap_exceeded');
+    assert.equal(existsSync(join(fx.recovery, 'c1_over.bin')), false);
+    assert.equal(statSync(join(fx.recovery, 'filler.bin')).size, CAP - 16);
+    assert.equal(statSync(join(fx.recovery, 'c1_fit.bin')).size, 16);
+    usage = recoveryUsage(fx.recovery);
+    actual = actualRecoveryFiles(fx.recovery);
+    assert.equal(usage.bytes, CAP);
+    assert.equal(usage.files, actual.files.length);
+    assert.equal(usage.bytes, actual.bytes);
+  } finally {
+    fx.cleanup();
+  }
+  const fx2 = fixture();
+  try {
+    expectCode(
+      () => writeRecoveryFile(fx2.recovery, 'c1_huge.bin', 'z'.repeat(CAP + 1)),
+      'recovery.cap_exceeded',
+    );
+    assert.equal(existsSync(join(fx2.recovery, 'c1_huge.bin')), false);
+    const usage2 = recoveryUsage(fx2.recovery);
+    const actual2 = actualRecoveryFiles(fx2.recovery);
+    assert.equal(usage2.bytes, actual2.bytes);
+    assert.equal(usage2.files, actual2.files.length);
+  } finally {
+    fx2.cleanup();
+  }
+});
+
+test('C2: the scan fails closed when the recovery directory contains a non-regular entry', () => {
+  const fx = fixture();
+  try {
+    mkdirSync(fx.recovery, { recursive: true });
+    writeFileSync(join(fx.recovery, 'existing.bin'), 'KEEP');
+    mkdirSync(join(fx.recovery, 'subdir'));
+    expectCode(() => recoveryUsage(fx.recovery), 'recovery.scan_failed');
+    expectCode(() => writeRecoveryFile(fx.recovery, 'c2_new.bin', 'N'), 'recovery.scan_failed');
+    assert.equal(existsSync(join(fx.recovery, 'c2_new.bin')), false);
+    assert.equal(statSync(join(fx.recovery, 'existing.bin')).size, 4);
+    if (!isWindows) {
+      rmSync(join(fx.recovery, 'subdir'), { recursive: true, force: true });
+      symlinkSync(join(fx.recovery, 'existing.bin'), join(fx.recovery, 'link.bin'));
+      expectCode(() => recoveryUsage(fx.recovery), 'recovery.scan_failed');
+      expectCode(
+        () => writeRecoveryFile(fx.recovery, 'c2_symlink.bin', 'N'),
+        'recovery.scan_failed',
+      );
+      assert.equal(existsSync(join(fx.recovery, 'c2_symlink.bin')), false);
+      assert.equal(statSync(join(fx.recovery, 'existing.bin')).size, 4);
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('C3: recovery usage counts every regular file including partial residue and the lock', () => {
+  const fx = fixture();
+  try {
+    mkdirSync(fx.recovery, { recursive: true });
+    writeFileSync(join(fx.recovery, 'chg_partial.snapshot'), 'PARTIAL');
+    const written = writeRecoveryFile(fx.recovery, 'chg_c3.attempting', 'ATTEMPT');
+    assert.equal(written.size, 7);
+    const usage = recoveryUsage(fx.recovery);
+    const actual = actualRecoveryFiles(fx.recovery);
+    assert.deepEqual(actual.files.sort(), [
+      '.recovery.lock',
+      'chg_c3.attempting',
+      'chg_partial.snapshot',
+    ]);
+    assert.equal(usage.files, 3);
+    assert.equal(usage.bytes, 14);
+    assert.equal(usage.bytes, actual.bytes);
+    assert.equal(usage.files, actual.files.length);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('C4: 8 processes of 10 MiB give 6 successes and 2 failures and keep usage at or below 64 MiB', async () => {
+  const fx = fixture();
+  try {
+    const runs = [];
+    for (let index = 0; index < 8; index += 1) {
+      const name = `c4_${index}.bin`;
+      runs.push({
+        name,
+        child: startChild(
+          concurrentWriterSource(fx, name, `'d'.repeat(${TEN_MIB})`, true),
+        ),
+      });
+    }
+    const results = [];
+    for (const run of runs) {
+      const exit = await run.child.waitExit();
+      assert.equal(exit.code, 0, run.child.getStderr());
+      const result = lastJson(run.child.all.join('\n'));
+      assert.equal(result.name, run.name);
+      results.push(result);
+    }
+    const successes = results.filter((result) => result.code === 'OK');
+    const failures = results.filter((result) => result.code !== 'OK');
+    assert.equal(successes.length, 6);
+    assert.equal(failures.length, 2);
+    for (const result of successes) {
+      assert.equal(result.size, TEN_MIB);
+      assert.equal(existsSync(join(fx.recovery, result.name)), true);
+    }
+    for (const result of failures) {
+      assert.ok(
+        result.code === 'recovery.cap_exceeded' || result.code === 'lock.busy',
+        `unexpected failure code ${result.code}`,
+      );
+      assert.equal(existsSync(join(fx.recovery, result.name)), false);
+    }
+    const usage = recoveryUsage(fx.recovery);
+    const actual = actualRecoveryFiles(fx.recovery);
+    assert.ok(usage.bytes <= CAP, `usage ${usage.bytes} is above the cap`);
+    assert.equal(usage.bytes, 6 * TEN_MIB);
+    assert.equal(usage.bytes, actual.bytes);
+    assert.equal(usage.files, actual.files.length);
+    assert.equal(usage.files, 7);
+    for (const result of failures) {
+      assert.equal(actual.files.includes(result.name), false);
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('C4b: one injected write failure under concurrent load leaves no residue and usage stays exact', async () => {
+  const fx = fixture();
+  try {
+    const runs = [];
+    for (let index = 0; index < 5; index += 1) {
+      const name = `c4b_${index}.bin`;
+      runs.push({
+        name,
+        child: startChild(
+          concurrentWriterSource(fx, name, `'e'.repeat(${TEN_MIB})`, true),
+        ),
+      });
+    }
+    runs.push({
+      name: 'c4b_bad.bin',
+      child: startChild(
+        concurrentWriterSource(fx, 'c4b_bad.bin', `'b'.repeat(1024)`, true),
+        { env: { PENGUIN_FS_SAFE_TEST_FAIL_RECOVERY_WRITE: 'c4b_bad.bin' } },
+      ),
+    });
+    const results = [];
+    for (const run of runs) {
+      const exit = await run.child.waitExit();
+      assert.equal(exit.code, 0, run.child.getStderr());
+      const result = lastJson(run.child.all.join('\n'));
+      assert.equal(result.name, run.name);
+      results.push(result);
+    }
+    const bad = results.find((result) => result.name === 'c4b_bad.bin');
+    assert.equal(bad.code, 'recovery.write_failed');
+    assert.equal(existsSync(join(fx.recovery, 'c4b_bad.bin')), false);
+    const successes = results.filter(
+      (result) => result.name !== 'c4b_bad.bin' && result.code === 'OK',
+    );
+    assert.equal(successes.length, 5);
+    const usage = recoveryUsage(fx.recovery);
+    const actual = actualRecoveryFiles(fx.recovery);
+    assert.equal(usage.bytes, 5 * TEN_MIB);
+    assert.equal(usage.bytes, actual.bytes);
+    assert.equal(usage.files, actual.files.length);
+    assert.equal(usage.files, 6);
+    assert.equal(actual.files.includes('c4b_bad.bin'), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('C5: an attempt at the usage boundary during another write gets lock.busy, no file, no usage change and no callback', async () => {
+  const fx = fixture();
+  const marker = join(fx.base, 'pause');
+  mkdirSync(marker);
+  let pausedChild;
+  try {
+    const initial = acquireRecoveryGate(fx.recovery);
+    initial.release();
+    makeFiller(fx.recovery, 'filler.bin', CAP);
+    const before = actualRecoveryFiles(fx.recovery);
+    pausedChild = startChild(pausedWriterSource(fx, 'c5_a.bin', 'A'), {
+      env: { PENGUIN_FS_SAFE_TEST_PAUSE_AFTER_RECOVERY_OPEN: marker },
+    });
+    await waitForPath(join(marker, 'paused'));
+
+    const contender = await runChild(contenderSource(fx, 'c5_b.bin', 'chg_c5'));
+    assert.equal(contender.code, 0, contender.stderr);
+    const outcome = lastJson(contender.stdout);
+    assert.equal(outcome.writeCode, 'lock.busy');
+    assert.equal(outcome.afterCode, 'lock.busy');
+    assert.equal(outcome.callbackCalls, 0);
+    assert.equal(existsSync(join(fx.recovery, 'c5_b.bin')), false);
+    assert.equal(existsSync(join(fx.recovery, 'chg_c5.snapshot')), false);
+    const during = actualRecoveryFiles(fx.recovery);
+    assert.deepEqual(during.files.sort(), before.files.sort());
+    assert.equal(during.bytes, before.bytes);
+
+    writeFileSync(join(marker, 'resume'), 'GO');
+    const exit = await pausedChild.waitExit();
+    assert.equal(exit.code, 0, pausedChild.getStderr());
+    const writer = lastJson(pausedChild.all.join('\n'));
+    assert.equal(writer.code, 'recovery.cap_exceeded');
+    assert.equal(existsSync(join(fx.recovery, 'c5_a.bin')), false);
+    const after = actualRecoveryFiles(fx.recovery);
+    assert.deepEqual(after.files.sort(), before.files.sort());
+    assert.equal(after.bytes, before.bytes);
+    const usage = recoveryUsage(fx.recovery);
+    assert.equal(usage.bytes, CAP);
+    assert.equal(usage.bytes, after.bytes);
+    assert.equal(usage.files, after.files.length);
+  } finally {
+    if (pausedChild) {
+      pausedChild.child.kill('SIGKILL');
+    }
+    fx.cleanup();
+  }
+});
+
+test('C6: the pause hook holds the gate after recovery open, contenders get lock.busy and the paused write then succeeds', async () => {
+  const fx = fixture();
+  const marker = join(fx.base, 'pause');
+  mkdirSync(marker);
+  let pausedChild;
+  try {
+    pausedChild = startChild(pausedWriterSource(fx, 'c6_a.bin', 'HELLO-PAUSED'), {
+      env: { PENGUIN_FS_SAFE_TEST_PAUSE_AFTER_RECOVERY_OPEN: marker },
+    });
+    await waitForPath(join(marker, 'paused'));
+    assert.equal(existsSync(join(fx.recovery, '.recovery.lock')), true);
+    assert.equal(existsSync(join(fx.recovery, 'c6_a.bin')), false);
+
+    const contender = await runChild(contenderSource(fx, 'c6_b.bin', 'chg_c6'));
+    assert.equal(contender.code, 0, contender.stderr);
+    const outcome = lastJson(contender.stdout);
+    assert.equal(outcome.writeCode, 'lock.busy');
+    assert.equal(outcome.afterCode, 'lock.busy');
+    assert.equal(outcome.callbackCalls, 0);
+    assert.equal(existsSync(join(fx.recovery, 'c6_b.bin')), false);
+    assert.equal(existsSync(join(fx.recovery, 'chg_c6.snapshot')), false);
+    const beforeResume = actualRecoveryFiles(fx.recovery);
+    assert.deepEqual(beforeResume.files.sort(), ['.recovery.lock']);
+    assert.equal(beforeResume.bytes, 0);
+
+    writeFileSync(join(marker, 'resume'), 'GO');
+    const exit = await pausedChild.waitExit();
+    assert.equal(exit.code, 0, pausedChild.getStderr());
+    const writer = lastJson(pausedChild.all.join('\n'));
+    assert.equal(writer.code, 'OK');
+    assert.equal(writer.size, 12);
+    const actual = actualRecoveryFiles(fx.recovery);
+    assert.deepEqual(actual.files.sort(), ['.recovery.lock', 'c6_a.bin']);
+    assert.equal(actual.bytes, 12);
+    const usage = recoveryUsage(fx.recovery);
+    assert.equal(usage.files, actual.files.length);
+    assert.equal(usage.bytes, actual.bytes);
+    assert.equal(usage.bytes, 12);
+  } finally {
+    if (pausedChild) {
+      pausedChild.child.kill('SIGKILL');
+    }
     fx.cleanup();
   }
 });

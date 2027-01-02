@@ -1040,10 +1040,15 @@ fn scan_usage_fd(dir: RawFd) -> SafeResult<(u64, u32)> {
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         };
-        if probe == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
-            bytes = bytes.saturating_add(st.st_size.max(0) as u64);
-            files = files.saturating_add(1);
+        if probe != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            unsafe { libc::closedir(stream) };
+            return Err(SafeError::new(
+                "recovery.scan_failed",
+                "The recovery directory contains a non-regular entry",
+            ));
         }
+        bytes = bytes.saturating_add(st.st_size.max(0) as u64);
+        files = files.saturating_add(1);
     }
     unsafe { libc::closedir(stream) };
     Ok((bytes, files))
@@ -1187,6 +1192,22 @@ pub fn claim_recovering(recovery_dir: &str, change_id: &str) -> SafeResult<()> {
     Ok(())
 }
 
+fn test_pause_after_recovery_open() {
+    let marker = match hooks::value("PENGUIN_FS_SAFE_TEST_PAUSE_AFTER_RECOVERY_OPEN") {
+        Some(value) => value,
+        None => return,
+    };
+    let dir = Path::new(&marker);
+    if std::fs::write(dir.join("paused"), b"paused").is_err() {
+        return;
+    }
+    let resume = dir.join("resume");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !resume.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub fn write_recovery_stage(
     recovery_dir: &str,
     name: &str,
@@ -1200,6 +1221,7 @@ pub fn write_recovery_stage(
     validate_recovery_name(name).map_err(map_err)?;
     let _gate = acquire_recovery_gate_locked(recovery_dir).map_err(map_err)?;
     let dir = open_recovery_dir(recovery_dir).map_err(map_err)?;
+    test_pause_after_recovery_open();
     let (used, _) = scan_usage_fd(dir.0).map_err(map_err)?;
     let new_size = data.len() as u64;
     if new_size > RECOVERY_CAP || used.saturating_add(new_size) > RECOVERY_CAP {
