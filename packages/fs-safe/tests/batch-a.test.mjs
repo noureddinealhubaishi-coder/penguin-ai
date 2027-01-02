@@ -1,4 +1,4 @@
-/* global Buffer, process, setTimeout */
+/* global Buffer, console, process, setTimeout */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -952,7 +952,6 @@ test('E1 Windows: probe with a new recovery directory records the real parent-fl
   try {
     try {
       const capability = probe(fx.root, fx.recovery);
-      // eslint-disable-next-line no-console
       console.log(
         `E1 RESULT ok release=${release} path=${fx.recovery} flush=${capability.flush}`,
       );
@@ -960,7 +959,6 @@ test('E1 Windows: probe with a new recovery directory records the real parent-fl
       assert.equal(existsSync(fx.recovery), true);
     } catch (error) {
       const code = String(error.message).split(':')[0];
-      // eslint-disable-next-line no-console
       console.log(
         `E1 RESULT refused release=${release} path=${fx.recovery} code=${code} message=${error.message}`,
       );
